@@ -162,4 +162,15 @@ func TestJiraAPILifecycleEndToEnd(t *testing.T) {
 	if detail.Issue.Key != "CORE-1" || len(detail.Comments) != 1 || len(detail.Runs) != 1 || len(detail.History) == 0 {
 		t.Fatalf("unexpected detail bundle: %+v", detail)
 	}
+
+	// Regression test: /previews/* must emit SAMEORIGIN + frame-ancestors 'self' (never DENY / 'none').
+	prevReq := httptest.NewRequest(http.MethodGet, "/previews/CORE-1/", nil)
+	prevRec := httptest.NewRecorder()
+	srv.ServeHTTP(prevRec, prevReq)
+	if got := prevRec.Header().Get("X-Frame-Options"); got != "SAMEORIGIN" {
+		t.Fatalf("expected X-Frame-Options: SAMEORIGIN on /previews/, got %q", got)
+	}
+	if csp := prevRec.Header().Get("Content-Security-Policy"); strings.Contains(csp, "frame-ancestors 'none'") || !strings.Contains(csp, "frame-ancestors 'self'") {
+		t.Fatalf("preview CSP must allow same-origin framing only, got %q", csp)
+	}
 }

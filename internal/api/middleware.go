@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fabianrwx/cadence/internal/preview"
+	"github.com/fabianrwx/cadence/internal/reconciler"
 	"github.com/fabianrwx/cadence/internal/store"
 )
 
@@ -32,6 +34,8 @@ type Config struct {
 	AuthMode     AuthMode
 	CookieSecure bool
 	SessionTTL   time.Duration
+	Reconciler   *reconciler.Reconciler
+	Previews     *preview.Manager
 }
 
 func currentUser(ctx context.Context) (store.User, bool) {
@@ -40,16 +44,25 @@ func currentUser(ctx context.Context) (store.User, bool) {
 }
 
 // withSecurityHeaders enforces strict security headers and CSP with zero
-// 'unsafe-inline' or 'unsafe-eval' in script-src.
+// 'unsafe-inline' or 'unsafe-eval' in script-src. Preview proxy routes
+// (/previews/*) receive SAMEORIGIN + frame-ancestors 'self' so Cadence can
+// safely embed ephemeral local app previews while still blocking clickjacking.
 func withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		if strings.HasPrefix(r.URL.Path, "/previews/") {
+			h.Set("X-Frame-Options", "SAMEORIGIN")
+			h.Set("Referrer-Policy", "no-referrer")
+			h.Set("Content-Security-Policy", "frame-ancestors 'self'")
+			next.ServeHTTP(w, r)
+			return
+		}
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
-		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		h.Set("Content-Security-Policy",
-			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'")
+			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'self'")
 		next.ServeHTTP(w, r)
 	})
 }

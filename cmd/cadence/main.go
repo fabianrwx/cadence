@@ -18,6 +18,8 @@ import (
 	"github.com/fabianrwx/cadence/internal/domain"
 	"github.com/fabianrwx/cadence/internal/events"
 	"github.com/fabianrwx/cadence/internal/mcp"
+	"github.com/fabianrwx/cadence/internal/preview"
+	"github.com/fabianrwx/cadence/internal/reconciler"
 	"github.com/fabianrwx/cadence/internal/secret"
 	"github.com/fabianrwx/cadence/internal/service"
 	"github.com/fabianrwx/cadence/internal/store"
@@ -93,12 +95,18 @@ func runServe(args []string) error {
 		return err
 	}
 
-	svc := service.New(st, events.NewBus(), encKey)
+	bus := events.NewBus()
+	svc := service.New(st, bus, encKey)
 	if *seedDemo {
 		if err := seedSampleProject(ctx, svc); err != nil {
 			log.Printf("seed warning: %v", err)
 		}
 	}
+
+	rec := reconciler.New(st, bus, encKey)
+	rec.Start(ctx)
+	prevMgr := preview.NewManager()
+	defer prevMgr.Shutdown()
 
 	spaFS, err := web.DistFS()
 	if err != nil {
@@ -107,6 +115,8 @@ func runServe(args []string) error {
 	srv, err := api.NewServer(ctx, svc, spaFS, api.Config{
 		AuthMode:     api.AuthMode(*authMode),
 		CookieSecure: *cookieSecure,
+		Reconciler:   rec,
+		Previews:     prevMgr,
 	})
 	if err != nil {
 		return err

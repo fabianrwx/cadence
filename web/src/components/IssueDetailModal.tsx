@@ -5,6 +5,7 @@ import {
   AtSign,
   Bot,
   CheckSquare,
+  Eye,
   GitBranch,
   History,
   Link2,
@@ -28,6 +29,7 @@ import type {
   Priority,
 } from '../types'
 import { AgentAvatar, IssueTypeIcon, MergeBadge, StatusLozenge } from './Badges'
+import { InteractiveDiffViewer, LivePreviewPane } from './DiffAndPreview'
 
 interface IssueDetailModalProps {
   projectKey: string
@@ -39,7 +41,7 @@ interface IssueDetailModalProps {
   onSelectIssue: (issueKey: string) => void
 }
 
-type ActivityTab = 'comments' | 'runs' | 'diff' | 'history'
+type ActivityTab = 'comments' | 'runs' | 'diff' | 'preview' | 'history'
 
 export function IssueDetailModal({
   projectKey,
@@ -95,12 +97,6 @@ export function IssueDetailModal({
     mutationFn: (runId: string) => api.cancelRun(projectKey, runId),
     onSuccess: invalidate,
     onError: (err: Error) => setErrorMsg(err.message),
-  })
-
-  const diffQuery = useQuery({
-    queryKey: ['issue-diff', projectKey, issueKey],
-    queryFn: () => api.getIssueDiff(projectKey, issueKey),
-    enabled: tab === 'diff',
   })
 
   const updateMut = useMutation({
@@ -507,6 +503,7 @@ export function IssueDetailModal({
                     { id: 'comments', label: `Comments (${comments.length})`, icon: MessageSquare },
                     { id: 'runs', label: `Agent Runs (${runs.length})`, icon: Terminal },
                     { id: 'diff', label: 'Diff', icon: GitBranch },
+                    { id: 'preview', label: 'Live Preview', icon: Eye },
                     { id: 'history', label: `History (${history.length})`, icon: History },
                   ] as const
                 ).map((t) => {
@@ -714,18 +711,16 @@ export function IssueDetailModal({
               )}
 
               {tab === 'diff' && (
-                <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3 font-mono text-xs overflow-x-auto max-h-96">
-                  {diffQuery.isLoading ? (
-                    <div className="text-[var(--text-muted)]">Loading git diff...</div>
-                  ) : diffQuery.data?.available && diffQuery.data.diff ? (
-                    <pre className="whitespace-pre text-[11px] leading-relaxed">{diffQuery.data.diff}</pre>
-                  ) : (
-                    <div className="text-[var(--text-muted)]">
-                      No commits on branch <code>{issue.branch_name}</code> yet (or project root_dir is not a local Git repo).
-                    </div>
-                  )}
-                </div>
+                <InteractiveDiffViewer
+                  projectKey={projectKey}
+                  issueKey={issueKey}
+                  branchName={issue.branch_name}
+                  comments={comments}
+                  onCommentAdded={invalidate}
+                />
               )}
+
+              {tab === 'preview' && <LivePreviewPane projectKey={projectKey} issueKey={issueKey} />}
 
               {tab === 'history' && (
                 <div className="space-y-2">
@@ -797,7 +792,7 @@ export function IssueDetailModal({
                   <option value="">Unassigned</option>
                   {agents.map((a) => (
                     <option key={a.id} value={a.id}>
-                      {a.name} ({a.role})
+                      {a.name}
                     </option>
                   ))}
                 </select>

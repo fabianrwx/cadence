@@ -4,11 +4,14 @@ import type {
   Agent,
   AgentPreset,
   AuditEvent,
+  DiffFile,
   Epic,
   Issue,
   IssueComment,
   IssueDependency,
   IssueDetailBundle,
+  PreviewAnnotation,
+  PreviewInstance,
   Project,
   ProjectDAG,
   User,
@@ -94,9 +97,38 @@ export const api = {
     ),
 
   getIssueDiff: (key: string, issueKey: string) =>
-    request<{ diff: string; available: boolean; reason?: string }>(
+    request<{ diff: string; files: DiffFile[]; target: string; available: boolean; reason?: string }>(
       `/api/projects/${key}/issues/${issueKey}/diff`,
     ),
+
+  getPreview: (key: string, issueKey: string) =>
+    request<PreviewInstance>(`/api/projects/${key}/issues/${issueKey}/preview`),
+  startPreview: (key: string, issueKey: string) =>
+    request<PreviewInstance>(`/api/projects/${key}/issues/${issueKey}/preview/start`, { method: 'POST' }),
+  stopPreview: (key: string, issueKey: string) =>
+    request<{ status: string }>(`/api/projects/${key}/issues/${issueKey}/preview/stop`, { method: 'POST' }),
+
+  listAnnotations: (key: string, issueKey: string) =>
+    request<PreviewAnnotation[]>(`/api/projects/${key}/issues/${issueKey}/annotations`),
+  createAnnotation: (key: string, issueKey: string, payload: Record<string, unknown>) =>
+    request<PreviewAnnotation>(`/api/projects/${key}/issues/${issueKey}/annotations`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  resolveAnnotation: (key: string, issueKey: string, annId: string, resolved: boolean) =>
+    request<{ resolved: boolean }>(`/api/projects/${key}/issues/${issueKey}/annotations/${annId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ resolved }),
+    }),
+  deleteAnnotation: (key: string, issueKey: string, annId: string) =>
+    request<{ deleted: boolean }>(`/api/projects/${key}/issues/${issueKey}/annotations/${annId}`, {
+      method: 'DELETE',
+    }),
+
+  kickMergeQueue: (key: string) =>
+    request<{ kicked: boolean }>(`/api/projects/${key}/merge-queue/kick`, { method: 'POST' }),
+  finalizeEpic: (key: string, epicId: string) =>
+    request<{ ok: boolean }>(`/api/projects/${key}/epics/${epicId}/finalize`, { method: 'POST' }),
 
   listAgents: (key: string) => request<Agent[]>(`/api/projects/${key}/agents`),
   listAgentPresets: () => request<AgentPreset[]>('/api/presets/agents'),
@@ -162,6 +194,10 @@ export function useProjectEvents(projectKey: string | undefined) {
       void qc.invalidateQueries({ queryKey: ['issue-detail', projectKey] })
     })
     es.addEventListener('budget.alert', refreshIssues)
+    es.addEventListener('merge.progress', refreshIssues)
+    es.addEventListener('epic.updated', () => {
+      void qc.invalidateQueries({ queryKey: ['epics', projectKey] })
+    })
     es.addEventListener('epic.created', () => {
       void qc.invalidateQueries({ queryKey: ['epics', projectKey] })
     })

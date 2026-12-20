@@ -255,3 +255,40 @@ export interface AuditEvent {
   reason: string
   created_at: string
 }
+
+export interface DiffLine {
+  type: 'hunk' | 'add' | 'del' | 'context'
+  old_line?: number
+  new_line?: number
+  content: string
+}
+
+export interface DiffFile {
+  path: string
+  additions: number
+  deletions: number
+  lines: DiffLine[]
+}
+
+export interface PreviewInstance {
+  issue_key?: string
+  port?: number
+  proxy_path?: string
+  status: 'starting' | 'running' | 'failed' | 'stopped'
+  error?: string
+  started_at?: string
+}
+
+export interface PreviewAnnotation {
+  id: string
+  project_id: string
+  issue_id: string
+  viewport: 'desktop' | 'tablet' | 'mobile'
+  x_pct: number
+  y_pct: number
+  url_path: string
+  selector: string
+  note: string
+  resolved: boolean
+  created_at: string
+}

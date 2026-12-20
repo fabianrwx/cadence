@@ -116,9 +116,17 @@ export function DeliveryView({
   issues: Issue[]
   onSelectIssue: (key: string) => void
 }) {
+  const qc = useQueryClient()
   const worktreesQuery = useQuery({
     queryKey: ['worktrees', projectKey],
     queryFn: () => api.listWorktrees(projectKey),
+  })
+  const kickMut = useMutation({
+    mutationFn: () => api.kickMergeQueue(projectKey),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['issues', projectKey] })
+      void qc.invalidateQueries({ queryKey: ['worktrees', projectKey] })
+    },
   })
 
   const queued = issues.filter((i) => i.merge_state !== 'none')
@@ -126,11 +134,20 @@ export function DeliveryView({
 
   return (
     <div className="p-6 space-y-6 overflow-y-auto h-full max-w-6xl">
-      <div>
-        <h1 className="text-lg font-bold text-[var(--text-primary)]">Merge Queue & Git Worktrees</h1>
-        <p className="text-xs text-[var(--text-muted)]">
-          QA approval enqueues work into the durable merge queue. Merges execute in a dedicated integration worktree and record a verified commit SHA.
-        </p>
+      <div className="flex items-center justify-between gap-4">
+        <div>
+          <h1 className="text-lg font-bold text-[var(--text-primary)]">Merge Queue & Git Worktrees</h1>
+          <p className="text-xs text-[var(--text-muted)]">
+            QA approval enqueues work into the durable merge queue. Merges execute in a dedicated <code>.worktrees/_integration</code> worktree and record a verified commit SHA.
+          </p>
+        </div>
+        <button
+          onClick={() => kickMut.mutate()}
+          disabled={kickMut.isPending}
+          className="px-3 py-1.5 rounded text-xs font-semibold bg-[var(--brand)] text-white hover:bg-[var(--brand-hover)] shrink-0"
+        >
+          Process Queue Now
+        </button>
       </div>
 
       <section className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] overflow-hidden">
@@ -392,6 +409,7 @@ export function SettingsView({ project }: { project: Project }) {
   const [budgetLimit, setBudgetLimit] = useState(project.budget_limit_usd)
   const [issueBudget, setIssueBudget] = useState(project.default_issue_budget_usd)
   const [testCmd, setTestCmd] = useState(project.test_command)
+  const [previewCmd, setPreviewCmd] = useState(project.preview_command)
   const [repoURL, setRepoURL] = useState(project.repo_url)
   const [gitUser, setGitUser] = useState(project.git_username)
   const [gitToken, setGitToken] = useState('')
@@ -500,6 +518,9 @@ export function SettingsView({ project }: { project: Project }) {
           <Field label="Custom Pre/Post-Merge Test Command">
             <input value={testCmd} onChange={(e) => setTestCmd(e.target.value)} placeholder="e.g., go test ./... -race" className="w-full font-mono px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" />
           </Field>
+          <Field label="Ephemeral Live Preview Command ($PORT injected automatically)">
+            <input value={previewCmd} onChange={(e) => setPreviewCmd(e.target.value)} placeholder="e.g., npm run dev -- --port $PORT" className="w-full font-mono px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" />
+          </Field>
           <button
             onClick={() =>
               saveMut.mutate({
@@ -508,6 +529,7 @@ export function SettingsView({ project }: { project: Project }) {
                 budget_limit_usd: budgetLimit,
                 default_issue_budget_usd: issueBudget,
                 test_command: testCmd,
+                preview_command: previewCmd,
               })
             }
             className="px-4 py-2 rounded bg-[var(--brand)] text-white font-semibold hover:bg-[var(--brand-hover)]"

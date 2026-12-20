@@ -11,7 +11,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/fabianrwx/cadence/internal/mcp"
+	"github.com/fabianrwx/cadence/internal/preview"
+	"github.com/fabianrwx/cadence/internal/reconciler"
 	"github.com/fabianrwx/cadence/internal/runner"
 	"github.com/fabianrwx/cadence/internal/service"
 	"github.com/fabianrwx/cadence/internal/store"
@@ -22,11 +26,13 @@ import (
 const sessionCookieName = "cadence_session"
 
 // Server wires Cadence's HTTP API, SSE event stream, MCP server, runner
-// controls, and embedded React SPA.
+// controls, merge reconciler, ephemeral preview proxy, and embedded React SPA.
 type Server struct {
 	svc        *service.Service
 	runs       *runner.Manager
 	mcpSrv     *mcp.Server
+	reconciler *reconciler.Reconciler
+	previews   *preview.Manager
 	cfg        Config
 	localUser  store.User
 	spaFS      fs.FS
@@ -34,7 +40,9 @@ type Server struct {
 	handler    http.Handler
 }
 
-// NewServer creates a configured HTTP handler.
+// Config holds HTTP server security and runtime configuration.
+// Optional Reconciler / PreviewManager fields can be provided by cmd/cadence
+// for lifecycle control; defaults are created automatically if nil.
 func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Config) (*Server, error) {
 	if cfg.AuthMode == "" {
 		cfg.AuthMode = AuthLocal
@@ -42,11 +50,21 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	if cfg.SessionTTL <= 0 {
 		cfg.SessionTTL = 7 * 24 * time.Hour
 	}
+	rec := cfg.Reconciler
+	if rec == nil {
+		rec = reconciler.New(svc.Store(), svc.Bus(), nil)
+	}
+	prev := cfg.Previews
+	if prev == nil {
+		prev = preview.NewManager()
+	}
 
 	s := &Server{
 		svc:        svc,
 		runs:       runner.NewManager(svc.Store(), svc.Bus(), nil),
 		mcpSrv:     mcp.NewServer(svc),
+		reconciler: rec,
+		previews:   prev,
 		cfg:        cfg,
 		spaFS:      spaFS,
 		loginLimit: newLoginLimiter(10, time.Minute),
@@ -102,8 +120,18 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	apiMux.HandleFunc("POST /api/projects/{key}/issues/{issueKey}/comments", s.handleAddComment)
 	apiMux.HandleFunc("POST /api/projects/{key}/issues/{issueKey}/dispatch", s.handleDispatchIssue)
 	apiMux.HandleFunc("GET /api/projects/{key}/issues/{issueKey}/diff", s.handleGetIssueDiff)
+	apiMux.HandleFunc("GET /api/projects/{key}/issues/{issueKey}/preview", s.handleGetPreview)
+	apiMux.HandleFunc("POST /api/projects/{key}/issues/{issueKey}/preview/start", s.handleStartPreview)
+	apiMux.HandleFunc("POST /api/projects/{key}/issues/{issueKey}/preview/stop", s.handleStopPreview)
+	apiMux.HandleFunc("GET /api/projects/{key}/issues/{issueKey}/annotations", s.handleListAnnotations)
+	apiMux.HandleFunc("POST /api/projects/{key}/issues/{issueKey}/annotations", s.handleCreateAnnotation)
+	apiMux.HandleFunc("PATCH /api/projects/{key}/issues/{issueKey}/annotations/{annId}", s.handleResolveAnnotation)
+	apiMux.HandleFunc("DELETE /api/projects/{key}/issues/{issueKey}/annotations/{annId}", s.handleDeleteAnnotation)
 	apiMux.HandleFunc("GET /api/projects/{key}/runs/{runId}/events", s.handleListRunEvents)
 	apiMux.HandleFunc("POST /api/projects/{key}/runs/{runId}/cancel", s.handleCancelRun)
+	apiMux.HandleFunc("POST /api/projects/{key}/merge-queue/kick", s.handleKickMergeQueue)
+	apiMux.HandleFunc("POST /api/projects/{key}/epics/{epicId}/finalize", s.handleFinalizeEpic)
+	apiMux.HandleFunc("GET /api/projects/{key}/outcomes", s.handleListOutcomes)
 	apiMux.HandleFunc("POST /api/projects/{key}/mcp/token", s.handleRotateMCPToken)
 
 	apiMux.HandleFunc("GET /api/projects/{key}/agents", s.handleListAgents)
@@ -112,6 +140,7 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	apiMux.HandleFunc("DELETE /api/projects/{key}/agents/{agentId}", s.handleDeleteAgent)
 
 	mux.Handle("/api/", s.requireAuth(apiMux))
+	mux.Handle("/previews/", s.requireAuth(http.HandlerFunc(s.handlePreviewProxy)))
 	mux.Handle("/", s.spaHandler())
 
 	s.handler = withSecurityHeaders(mux)
@@ -654,15 +683,230 @@ func (s *Server) handleGetIssueDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if proj.RootDir == "" || iss.BranchName == "" {
-		writeJSON(w, http.StatusOK, map[string]any{"diff": "", "available": false})
+		writeJSON(w, http.StatusOK, map[string]any{"diff": "", "files": []vcs.DiffFile{}, "target": proj.DefaultBranch, "available": false})
 		return
 	}
-	diff, err := vcs.DiffBranch(r.Context(), proj.RootDir, iss.BranchName, proj.DefaultBranch)
+	// Diff epic stories against their epic integration branch (fixing Shepherd v1's main-diff leak).
+	target := proj.DefaultBranch
+	if iss.EpicID != "" {
+		if epics, err := s.svc.Store().ListEpics(r.Context(), proj.ID, proj.Key); err == nil {
+			for _, ep := range epics {
+				if ep.ID == iss.EpicID && ep.IntegrationBranch != "" {
+					if _, refErr := vcs.RunGit(r.Context(), proj.RootDir, "rev-parse", "--verify", "refs/heads/"+ep.IntegrationBranch); refErr == nil {
+						target = ep.IntegrationBranch
+					}
+					break
+				}
+			}
+		}
+	}
+	diff, err := vcs.DiffBranch(r.Context(), proj.RootDir, iss.BranchName, target)
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"diff": "", "available": false, "reason": err.Error()})
+		writeJSON(w, http.StatusOK, map[string]any{"diff": "", "files": []vcs.DiffFile{}, "target": target, "available": false, "reason": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"diff": diff, "available": true})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"diff":      diff,
+		"files":     vcs.ParseUnifiedDiff(diff),
+		"target":    target,
+		"available": true,
+	})
+}
+
+func (s *Server) handlePreviewProxy(w http.ResponseWriter, r *http.Request) {
+	trimmed := strings.TrimPrefix(r.URL.Path, "/previews/")
+	issueKey, _, _ := strings.Cut(trimmed, "/")
+	if issueKey == "" {
+		http.NotFound(w, r)
+		return
+	}
+	s.previews.ServeProxy(w, r, issueKey)
+}
+
+func (s *Server) handleGetPreview(w http.ResponseWriter, r *http.Request) {
+	inst, ok := s.previews.Get(r.PathValue("issueKey"))
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "stopped"})
+		return
+	}
+	writeJSON(w, http.StatusOK, inst)
+}
+
+func (s *Server) handleStartPreview(w http.ResponseWriter, r *http.Request) {
+	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	iss, err := s.svc.Store().GetIssue(r.Context(), proj.ID, r.PathValue("issueKey"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	workDir := iss.WorktreePath
+	if workDir == "" {
+		workDir = proj.RootDir
+	}
+	inst, err := s.previews.Start(r.Context(), iss.Key, workDir, proj.PreviewCommand)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, inst)
+}
+
+func (s *Server) handleStopPreview(w http.ResponseWriter, r *http.Request) {
+	_ = s.previews.Stop(r.PathValue("issueKey"))
+	writeJSON(w, http.StatusOK, map[string]string{"status": "stopped"})
+}
+
+func (s *Server) handleListAnnotations(w http.ResponseWriter, r *http.Request) {
+	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	iss, err := s.svc.Store().GetIssue(r.Context(), proj.ID, r.PathValue("issueKey"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	list, err := s.svc.Store().ListPreviewAnnotations(r.Context(), iss.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleCreateAnnotation(w http.ResponseWriter, r *http.Request) {
+	u, _ := currentUser(r.Context())
+	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	iss, err := s.svc.Store().GetIssue(r.Context(), proj.ID, r.PathValue("issueKey"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	var req struct {
+		Viewport string  `json:"viewport"`
+		XPct     float64 `json:"x_pct"`
+		YPct     float64 `json:"y_pct"`
+		URLPath  string  `json:"url_path"`
+		Selector string  `json:"selector"`
+		Note     string  `json:"note"`
+	}
+	if err := decodeJSON(r, &req); err != nil || strings.TrimSpace(req.Note) == "" {
+		writeError(w, http.StatusBadRequest, "annotation note is required")
+		return
+	}
+	ann, err := s.svc.Store().CreatePreviewAnnotation(r.Context(), store.PreviewAnnotation{
+		ID:           uuid.NewString(),
+		ProjectID:    proj.ID,
+		IssueID:      iss.ID,
+		AuthorUserID: u.ID,
+		Viewport:     req.Viewport,
+		XPct:         req.XPct,
+		YPct:         req.YPct,
+		URLPath:      req.URLPath,
+		Selector:     strings.TrimSpace(req.Selector),
+		Note:         strings.TrimSpace(req.Note),
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, ann)
+}
+
+func (s *Server) handleResolveAnnotation(w http.ResponseWriter, r *http.Request) {
+	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	var req struct {
+		Resolved bool `json:"resolved"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.svc.Store().SetPreviewAnnotationResolved(r.Context(), proj.ID, r.PathValue("annId"), req.Resolved); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"resolved": req.Resolved})
+}
+
+func (s *Server) handleDeleteAnnotation(w http.ResponseWriter, r *http.Request) {
+	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	if err := s.svc.Store().DeletePreviewAnnotation(r.Context(), proj.ID, r.PathValue("annId")); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleKickMergeQueue(w http.ResponseWriter, r *http.Request) {
+	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	s.reconciler.Kick(proj.ID)
+	writeJSON(w, http.StatusAccepted, map[string]bool{"kicked": true})
+}
+
+func (s *Server) handleFinalizeEpic(w http.ResponseWriter, r *http.Request) {
+	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	epics, err := s.svc.Store().ListEpics(r.Context(), proj.ID, proj.Key)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var target *store.Epic
+	for i := range epics {
+		if epics[i].ID == r.PathValue("epicId") {
+			target = &epics[i]
+			break
+		}
+	}
+	if target == nil {
+		writeError(w, http.StatusNotFound, "epic not found")
+		return
+	}
+	issues, _ := s.svc.Store().ListIssues(r.Context(), proj.ID)
+	if err := s.reconciler.FinalizeEpic(r.Context(), proj, *target, issues); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleListOutcomes(w http.ResponseWriter, r *http.Request) {
+	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	list, err := s.svc.Store().ListStoryOutcomes(r.Context(), proj.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
 }
 
 func (s *Server) handleListRunEvents(w http.ResponseWriter, r *http.Request) {
