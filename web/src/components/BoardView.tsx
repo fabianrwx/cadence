@@ -422,14 +422,14 @@ function IssueCardContent({ issue, epic, agent }: { issue: Issue; epic?: Epic; a
       </div>
 
       {/* Classic Jira Card Footer */}
-      <div className="flex items-center justify-between pt-1.5 border-t border-[var(--border-subtle)]/60">
-        <div className="flex items-center gap-1.5">
+      <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[var(--border-subtle)]/60">
+        <div className="flex items-center gap-1.5 min-w-0">
           <IssueTypeIcon type={issue.issue_type} />
-          <span className="text-[11px] font-semibold text-[var(--text-muted)] tracking-tight">
+          <span className="text-[11px] font-semibold text-[var(--text-muted)] tracking-tight whitespace-nowrap shrink-0">
             {issue.key}
           </span>
           {totalAC > 0 && (
-            <span className="text-[10px] text-[var(--text-muted)] ml-1">
+            <span className="text-[10px] text-[var(--text-muted)] whitespace-nowrap shrink-0">
               {doneAC}/{totalAC}
             </span>
           )}

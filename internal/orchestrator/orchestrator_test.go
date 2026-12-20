@@ -100,6 +100,10 @@ func TestAutonomousSDLCLoopsRecoveryAndEpicDecompose(t *testing.T) {
 		if a.Handle == "marcus-backend" {
 			marcus = a
 		}
+		if a.Role == domain.RoleReviewer {
+			a.SystemPrompt = "CUSTOM_QA_POLICY: verify GET /api/stats"
+			_, _ = st.UpdateAgent(ctx, a)
+		}
 	}
 
 	ep, err := svc.CreateEpic(ctx, proj.Key, u.ID, service.CreateEpicInput{
@@ -201,6 +205,9 @@ func TestAutonomousSDLCLoopsRecoveryAndEpicDecompose(t *testing.T) {
 	if qaReq.AgentHandle == "marcus-backend" {
 		t.Fatal("implementer must never be auto-dispatched as QA reviewer")
 	}
+	if !strings.Contains(qaReq.Prompt, "CUSTOM_QA_POLICY: verify GET /api/stats") {
+		t.Fatalf("expected QA reviewer SystemPrompt to be included in review prompt, got: %s", qaReq.Prompt)
+	}
 
 	time.Sleep(50 * time.Millisecond)
 
@@ -213,6 +220,9 @@ func TestAutonomousSDLCLoopsRecoveryAndEpicDecompose(t *testing.T) {
 	})
 	if reworkReq.ResumeID == "" {
 		t.Fatal("expected rework dispatch to pass --resume session ID from prior run")
+	}
+	if !strings.Contains(reworkReq.Prompt, "Repository Lessons to Apply:") {
+		t.Fatalf("expected rework prompt to include freshly recorded qa_rejection memory, got: %s", reworkReq.Prompt)
 	}
 	mems, _ := st.ListEffectiveMemories(ctx, proj.ID, 10)
 	if len(mems) == 0 || mems[0].SourceKind != "qa_rejection" {

@@ -4,6 +4,31 @@
 
 ---
 
+## Product Tour
+
+> Captured live from an autonomous multi-provider **Claude Code + Agy** delivery of *FlagForge* (backend Go API → auto-unblocked frontend console → QA `CHANGES_REQUESTED` rejection → automatic Living Memory capture → developer `--resume` retry → QA `PASS` → Merge Queue integration).
+
+### Active Board — Light & Dark Mode
+| Light Mode | Dark Mode |
+|---|---|
+| ![Cadence Active Board in Light Mode](docs/screenshots/board-light.png) | ![Cadence Active Board in Dark Mode](docs/screenshots/board-dark.png) |
+
+### Issue Detail, Subtasks & Live Embedded Preview
+| Issue Detail (Subtasks, Acceptance Criteria, Spend & QA Rounds) | Live Preview Server inside Issue Detail (`FLAG-2`) |
+|---|---|
+| ![Cadence Issue Detail with Subtasks and QA Rounds](docs/screenshots/issue-detail-qa-retry.png) | ![Cadence Embedded Live Preview](docs/screenshots/live-preview.png) |
+
+### Epics & Topological Dependency Graph
+![Cadence Epics and Topological Dependency DAG](docs/screenshots/epics-dag.png)
+
+### Fleet Intelligence & Living Engineering Memory Fabric
+![Cadence Fleet Intelligence and Living Memory Fabric](docs/screenshots/insights-memory.png)
+
+### All Issues Table (Dark Mode)
+![Cadence All Issues Table in Dark Mode](docs/screenshots/all-issues-dark.png)
+
+---
+
 ## Key Capabilities
 
 - **Enterprise Jira Ergonomics (Light & Dark Mode):** Drag-and-drop Kanban Board with interactive Epic/Agent swimlanes, Backlog with Epics drawer, All Issues filterable/sortable table with bulk actions, full Issue Detail view (inline Markdown spec, checkable Acceptance Criteria, Subtasks, Linked Issues, History audit trail), `Cmd+K` Command Palette, and live SSE push (zero polling loops).

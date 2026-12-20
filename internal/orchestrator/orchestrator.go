@@ -221,16 +221,43 @@ func (o *Orchestrator) dispatchQAReviewer(ctx context.Context, proj store.Projec
 		return
 	}
 
-	prompt := fmt.Sprintf(
-		"You are conducting an independent QA Review of %s — %s.\n"+
-			"Branch: %s | Worktree: %s\n\n"+
-			"1. Inspect the diff against %s and verify every acceptance criterion.\n"+
+	var b strings.Builder
+	if reviewer.SystemPrompt != "" {
+		b.WriteString(reviewer.SystemPrompt + "\n\n")
+	}
+	fmt.Fprintf(&b, "You are conducting an independent QA Review of %s — %s.\n", iss.Key, iss.Title)
+	fmt.Fprintf(&b, "Branch: %s | Worktree: %s\n\n", iss.BranchName, iss.WorktreePath)
+	if iss.Description != "" {
+		b.WriteString("Issue Description:\n" + iss.Description + "\n\n")
+	}
+	if len(iss.AcceptanceCriteria) > 0 {
+		b.WriteString("Acceptance Criteria:\n")
+		for _, ac := range iss.AcceptanceCriteria {
+			mark := "[ ]"
+			if ac.Done {
+				mark = "[x]"
+			}
+			fmt.Fprintf(&b, "- %s %s\n", mark, ac.Text)
+		}
+		b.WriteString("\n")
+	}
+	if memories, err := o.store.ListEffectiveMemories(ctx, proj.ID, 6); err == nil && len(memories) > 0 {
+		b.WriteString("Repository & Global Engineering Lessons (verify compliance):\n")
+		for _, m := range memories {
+			fmt.Fprintf(&b, "- [%s/%s] %s\n", m.Scope, m.Category, m.Lesson)
+		}
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(&b,
+		"1. Inspect the diff against %s and verify every acceptance criterion and policy requirement.\n"+
 			"2. Run the automated test suite (%s).\n"+
 			"3. Call Cadence MCP tool `cadence_submit_qa_verdict` with issue_key=%s, reviewer_handle=%s, "+
-			"and verdict=PASS (if verified) or verdict=CHANGES_REQUESTED (with concrete file-and-line feedback).",
-		iss.Key, iss.Title, iss.BranchName, iss.WorktreePath, proj.DefaultBranch,
-		nonEmptyOr(proj.TestCommand, "project tests"), iss.Key, reviewer.Handle,
+			"and verdict=PASS (if verified) or verdict=CHANGES_REQUESTED (with concrete file-and-line feedback). "+
+			"If MCP tools are not loaded in your CLI, submit via: `curl -sf -X POST \"$CADENCE_MCP_URL\" -H \"Authorization: Bearer $CADENCE_MCP_TOKEN\" -H \"Content-Type: application/json\" -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cadence_submit_qa_verdict\",\"arguments\":{\"issue_key\":\"%s\",\"reviewer_handle\":\"%s\",\"verdict\":\"PASS\",\"notes\":\"<details>\"}}}'`.",
+		proj.DefaultBranch, nonEmptyOr(proj.TestCommand, "project tests"),
+		iss.Key, reviewer.Handle, iss.Key, reviewer.Handle,
 	)
+	prompt := b.String()
 
 	if _, err := o.runs.Dispatch(ctx, runner.DispatchInput{
 		ProjectKey: proj.Key,
@@ -262,11 +289,31 @@ func (o *Orchestrator) dispatchReworkOrHeal(ctx context.Context, proj store.Proj
 	if iss.MergeState == domain.MergeFailed {
 		kind = "heal"
 	}
-	prompt := fmt.Sprintf(
-		"%s (%s) returned for %s (QA rounds: %d, heal attempts: %d).\n\nLatest feedback:\n%s\n\n"+
-			"Address every point, run tests, commit your fixes on branch %s, and call `cadence_submit_for_review`.",
-		iss.Key, iss.Title, kind, iss.ReviewRounds, iss.HealAttempts, latestFeedback, iss.BranchName,
+	handle := ""
+	if agents, err := o.store.ListAgents(ctx, proj.ID); err == nil {
+		for _, a := range agents {
+			if a.ID == iss.AssignedAgentID {
+				handle = a.Handle
+				break
+			}
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s (%s) returned for %s (QA rounds: %d, heal attempts: %d).\n\nLatest feedback:\n%s\n\n",
+		iss.Key, iss.Title, kind, iss.ReviewRounds, iss.HealAttempts, latestFeedback)
+	if memories, err := o.store.ListEffectiveMemories(ctx, proj.ID, 6); err == nil && len(memories) > 0 {
+		b.WriteString("Repository Lessons to Apply:\n")
+		for _, m := range memories {
+			fmt.Fprintf(&b, "- [%s/%s] %s\n", m.Scope, m.Category, m.Lesson)
+		}
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(&b,
+		"Address every point, run tests (%s), commit your fixes on branch %s, and call `cadence_submit_for_review` "+
+			"(or curl fallback via `$CADENCE_MCP_URL` / `$CADENCE_MCP_TOKEN` with issue_key=%s, agent_handle=%s).",
+		nonEmptyOr(proj.TestCommand, "project tests"), iss.BranchName, iss.Key, handle,
 	)
+	prompt := b.String()
 
 	if _, err := o.runs.Dispatch(ctx, runner.DispatchInput{
 		ProjectKey: proj.Key,

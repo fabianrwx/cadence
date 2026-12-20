@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"os"
 	"path"
 	"strings"
 	"time"
@@ -772,6 +773,11 @@ func (s *Server) handleStartPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	workDir := iss.WorktreePath
+	if workDir != "" {
+		if _, statErr := os.Stat(workDir); statErr != nil {
+			workDir = ""
+		}
+	}
 	if workDir == "" {
 		workDir = proj.RootDir
 	}
