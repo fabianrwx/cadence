@@ -20,21 +20,22 @@ import (
 
 // RunRequest describes one structured agent invocation inside a worktree.
 type RunRequest struct {
-	RunID        string
-	ProjectID    string
-	ProjectKey   string
-	IssueID      string
-	IssueKey     string
-	AgentID      string
-	AgentHandle  string
-	Provider     string // "claude" | "gemini" | "codex" | "custom"
-	Model        string
-	CLICommand   string
-	WorkDir      string
-	Prompt       string
-	ResumeID     string
-	ExtraEnv     []string
-	Timeout      time.Duration
+	RunID         string
+	ProjectID     string
+	ProjectKey    string
+	IssueID       string
+	IssueKey      string
+	AgentID       string
+	AgentHandle   string
+	Provider      string // "claude" | "agy" | "gemini" | "codex" | "custom"
+	Model         string
+	CLICommand    string
+	WorkDir       string
+	Prompt        string
+	ResumeID      string
+	MCPConfigPath string
+	ExtraEnv      []string
+	Timeout       time.Duration
 }
 
 // StreamEvent is a single normalized event parsed from an agent's JSON stream.
@@ -83,7 +84,8 @@ type Runner interface {
 func ScrubbedEnv(extra ...string) []string {
 	allowedPrefixes := []string{
 		"PATH=", "HOME=", "USER=", "SHELL=", "LANG=", "LC_", "TMPDIR=", "XDG_",
-		"ANTHROPIC_", "CLAUDE_", "GEMINI_", "GOOGLE_API_KEY=", "OPENAI_", "CODEX_",
+		"GOPATH=", "GOCACHE=", "GOMODCACHE=", "GOROOT=",
+		"ANTHROPIC_", "CLAUDE_", "GEMINI_", "GOOGLE_", "AGY_", "OPENAI_", "CODEX_",
 		"HTTPS_PROXY=", "HTTP_PROXY=", "NO_PROXY=", "SSL_CERT_",
 	}
 	blockedExact := map[string]bool{
@@ -116,6 +118,8 @@ func BuildCommand(req RunRequest) (string, []string, error) {
 		switch provider {
 		case "claude":
 			bin = "claude"
+		case "agy":
+			bin = "agy"
 		case "gemini":
 			bin = "gemini"
 		case "codex":
@@ -127,7 +131,20 @@ func BuildCommand(req RunRequest) (string, []string, error) {
 
 	switch provider {
 	case "claude":
-		args := []string{"-p", req.Prompt, "--output-format", "stream-json", "--verbose"}
+		args := []string{"-p", req.Prompt, "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"}
+		if req.Model != "" {
+			args = append(args, "--model", req.Model)
+		}
+		if req.ResumeID != "" {
+			args = append(args, "--resume", req.ResumeID)
+		}
+		if req.MCPConfigPath != "" {
+			args = append(args, "--mcp-config", req.MCPConfigPath)
+		}
+		return bin, args, nil
+
+	case "agy":
+		args := []string{"-p", req.Prompt, "--output-format", "stream-json", "--dangerously-skip-permissions"}
 		if req.Model != "" {
 			args = append(args, "--model", req.Model)
 		}
@@ -137,14 +154,14 @@ func BuildCommand(req RunRequest) (string, []string, error) {
 		return bin, args, nil
 
 	case "gemini":
-		args := []string{"-p", req.Prompt, "--output-format", "stream-json"}
+		args := []string{"-p", req.Prompt, "--output-format", "stream-json", "--yolo"}
 		if req.Model != "" {
 			args = append(args, "--model", req.Model)
 		}
 		return bin, args, nil
 
 	case "codex":
-		args := []string{"exec", "--json"}
+		args := []string{"exec", "--json", "--full-auto"}
 		if req.Model != "" {
 			args = append(args, "--model", req.Model)
 		}

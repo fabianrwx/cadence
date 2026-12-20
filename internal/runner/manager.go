@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -226,22 +227,31 @@ func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRu
 		extraEnv = append(extraEnv, "CADENCE_API_URL="+in.BaseAPIURL)
 	}
 
+	var mcpCfg string
+	if proj.RootDir != "" {
+		candidate := filepath.Join(proj.RootDir, ".mcp.json")
+		if _, err := os.Stat(candidate); err == nil {
+			mcpCfg = candidate
+		}
+	}
+
 	handle, err := m.runner.Start(context.Background(), RunRequest{
-		RunID:       runID,
-		ProjectID:   proj.ID,
-		ProjectKey:  proj.Key,
-		IssueID:     iss.ID,
-		IssueKey:    iss.Key,
-		AgentID:     ag.ID,
-		AgentHandle: ag.Handle,
-		Provider:    ag.Provider,
-		Model:       ag.Model,
-		CLICommand:  ag.CLICommand,
-		WorkDir:     workDir,
-		Prompt:      prompt,
-		ResumeID:    resumeID,
-		ExtraEnv:    extraEnv,
-		Timeout:     m.timeout,
+		RunID:         runID,
+		ProjectID:     proj.ID,
+		ProjectKey:    proj.Key,
+		IssueID:       iss.ID,
+		IssueKey:      iss.Key,
+		AgentID:       ag.ID,
+		AgentHandle:   ag.Handle,
+		Provider:      ag.Provider,
+		Model:         ag.Model,
+		CLICommand:    ag.CLICommand,
+		WorkDir:       workDir,
+		Prompt:        prompt,
+		ResumeID:      resumeID,
+		MCPConfigPath: mcpCfg,
+		ExtraEnv:      extraEnv,
+		Timeout:       m.timeout,
 	})
 	if err != nil {
 		releaseSlot()
@@ -454,6 +464,10 @@ func buildIssuePrompt(proj store.Project, iss store.Issue, ag store.Agent, kind 
 		}
 		b.WriteString("\n")
 	}
-	b.WriteString("Use Cadence MCP tools to update issue state, post comments, and submit for QA review after committing and testing your changes.")
+	b.WriteString("Execution instructions:\n")
+	b.WriteString("1. You are already inside the isolated Git worktree checked out on branch " + iss.BranchName + ".\n")
+	b.WriteString("2. Implement all requirements and acceptance criteria cleanly, and write/run automated tests to verify.\n")
+	b.WriteString("3. Stage and commit all changes (`git add -A && git commit -m \"...\"`) on this branch.\n")
+	b.WriteString("4. If Cadence MCP tools are available, call `cadence_submit_for_review` with issue_key=" + iss.Key + " and agent_handle=" + ag.Handle + "; otherwise finish with a concise summary of files changed and test results.\n")
 	return b.String()
 }
