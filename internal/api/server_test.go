@@ -280,3 +280,132 @@ func TestAPICloneProjectAndSyncEndpoint(t *testing.T) {
 		t.Fatalf("unexpected sync response: %+v", syncRes)
 	}
 }
+
+func TestAdversarial_TeamInitialSetupTokenAndInviteLifecycle(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, svc := newTestAPI(t, AuthTeam)
+
+	setupToken, needed, err := svc.EnsureSetupToken(ctx)
+	if err != nil || !needed {
+		t.Fatalf("EnsureSetupToken: needed=%v err=%v", needed, err)
+	}
+
+	// /api/auth/status advertises setup_required=true without leaking any token.
+	stReq := httptest.NewRequest(http.MethodGet, "/api/auth/status", nil)
+	stRec := httptest.NewRecorder()
+	srv.ServeHTTP(stRec, stReq)
+	if stRec.Code != http.StatusOK || !strings.Contains(stRec.Body.String(), `"setup_required":true`) || strings.Contains(stRec.Body.String(), setupToken) {
+		t.Fatalf("unexpected /api/auth/status: %d %s", stRec.Code, stRec.Body.String())
+	}
+
+	// Cross-origin POST /api/auth/setup rejected with 403.
+	xOrigin := httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"setup_token":"x","username":"a","password":"password123"}`))
+	xOrigin.Host = "cadence.example.com"
+	xOrigin.Header.Set("Origin", "https://evil.example")
+	xRec := httptest.NewRecorder()
+	srv.ServeHTTP(xRec, xOrigin)
+	if xRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-origin setup, got %d", xRec.Code)
+	}
+
+	// Wrong token fails with 401.
+	badSetup := httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"setup_token":"bogus","username":"owner","password":"strong-password-1"}`))
+	badSetup.RemoteAddr = "10.0.1.1:1111"
+	badRec := httptest.NewRecorder()
+	srv.ServeHTTP(badRec, badSetup)
+	if badRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad setup token, got %d %s", badRec.Code, badRec.Body.String())
+	}
+
+	// Valid setup token creates admin, sets Secure+HttpOnly cookie, and closes setup.
+	setupBody, _ := json.Marshal(map[string]any{
+		"setup_token":  setupToken,
+		"username":     "owner",
+		"display_name": "Workspace Owner",
+		"email":        "owner@example.com",
+		"password":     "strong-password-1",
+	})
+	okSetup := httptest.NewRequest(http.MethodPost, "/api/auth/setup", bytes.NewReader(setupBody))
+	okSetup.RemoteAddr = "10.0.1.2:2222"
+	okRec := httptest.NewRecorder()
+	srv.ServeHTTP(okRec, okSetup)
+	if okRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 initial setup, got %d %s", okRec.Code, okRec.Body.String())
+	}
+	adminCookies := okRec.Result().Cookies()
+	if len(adminCookies) == 0 || !adminCookies[0].HttpOnly || !adminCookies[0].Secure {
+		t.Fatalf("expected HttpOnly+Secure session cookie, got %+v", adminCookies)
+	}
+
+	// Replaying setup token returns 403.
+	replay := httptest.NewRequest(http.MethodPost, "/api/auth/setup", bytes.NewReader(setupBody))
+	replay.RemoteAddr = "10.0.1.3:3333"
+	replayRec := httptest.NewRecorder()
+	srv.ServeHTTP(replayRec, replay)
+	if replayRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on setup replay, got %d %s", replayRec.Code, replayRec.Body.String())
+	}
+
+	// Admin creates a member invite.
+	invBody, _ := json.Marshal(map[string]any{"email": "dev@example.com", "role": "member", "expires_hours": 24})
+	invReq := httptest.NewRequest(http.MethodPost, "/api/team/invites", bytes.NewReader(invBody))
+	invReq.AddCookie(adminCookies[0])
+	invRec := httptest.NewRecorder()
+	srv.ServeHTTP(invRec, invReq)
+	if invRec.Code != http.StatusCreated {
+		t.Fatalf("create invite failed: %d %s", invRec.Code, invRec.Body.String())
+	}
+	var invResp struct {
+		Token      string `json:"token"`
+		InvitePath string `json:"invite_path"`
+	}
+	if err := json.Unmarshal(invRec.Body.Bytes(), &invResp); err != nil || invResp.Token == "" {
+		t.Fatalf("unexpected invite response: %s", invRec.Body.String())
+	}
+
+	// Teammate inspects and accepts invite.
+	inspReq := httptest.NewRequest(http.MethodGet, "/api/auth/invites/"+invResp.Token, nil)
+	inspReq.RemoteAddr = "10.0.2.1:4444"
+	inspRec := httptest.NewRecorder()
+	srv.ServeHTTP(inspRec, inspReq)
+	if inspRec.Code != http.StatusOK || !strings.Contains(inspRec.Body.String(), `"role":"member"`) {
+		t.Fatalf("inspect invite failed: %d %s", inspRec.Code, inspRec.Body.String())
+	}
+
+	accBody, _ := json.Marshal(map[string]any{
+		"token":        invResp.Token,
+		"username":     "teammate",
+		"display_name": "Dev Teammate",
+		"password":     "teammate-pass-123",
+	})
+	accReq := httptest.NewRequest(http.MethodPost, "/api/auth/invites/accept", bytes.NewReader(accBody))
+	accReq.RemoteAddr = "10.0.2.2:5555"
+	accRec := httptest.NewRecorder()
+	srv.ServeHTTP(accRec, accReq)
+	if accRec.Code != http.StatusCreated {
+		t.Fatalf("accept invite failed: %d %s", accRec.Code, accRec.Body.String())
+	}
+	memberCookies := accRec.Result().Cookies()
+	if len(memberCookies) == 0 {
+		t.Fatal("expected session cookie for accepted teammate")
+	}
+
+	// Member cannot access admin-only /api/team/invites.
+	forbReq := httptest.NewRequest(http.MethodGet, "/api/team/invites", nil)
+	forbReq.AddCookie(memberCookies[0])
+	forbRec := httptest.NewRecorder()
+	srv.ServeHTTP(forbRec, forbReq)
+	if forbRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for member listing invites, got %d %s", forbRec.Code, forbRec.Body.String())
+	}
+
+	// Replaying used invite fails with 401.
+	accReplay := httptest.NewRequest(http.MethodPost, "/api/auth/invites/accept", bytes.NewReader(accBody))
+	accReplay.RemoteAddr = "10.0.2.3:6666"
+	accReplayRec := httptest.NewRecorder()
+	srv.ServeHTTP(accReplayRec, accReplay)
+	if accReplayRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on invite replay, got %d %s", accReplayRec.Code, accReplayRec.Body.String())
+	}
+}

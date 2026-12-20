@@ -100,9 +100,13 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	mux := http.NewServeMux()
 	// Public health & auth
 	mux.HandleFunc("GET /api/healthz", s.handleHealthz)
+	mux.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
 	mux.HandleFunc("GET /api/auth/me", s.handleAuthMe)
+	mux.HandleFunc("POST /api/auth/setup", s.handleInitialSetup)
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
+	mux.HandleFunc("GET /api/auth/invites/{token}", s.handleInspectInvite)
+	mux.HandleFunc("POST /api/auth/invites/accept", s.handleAcceptInvite)
 	// Token-authenticated MCP Streamable HTTP endpoint (never uses session cookies or per-req tx).
 	mux.Handle("/mcp", s.mcpSrv)
 	if s.broker != nil {
@@ -112,6 +116,11 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	// Protected API routes (deny-by-default in team mode via wrapAPI)
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("GET /api/presets/agents", s.handleListAgentPresets)
+	apiMux.HandleFunc("GET /api/team/users", s.handleListTeamUsers)
+	apiMux.HandleFunc("DELETE /api/team/users/{userId}", s.handleDeleteTeamUser)
+	apiMux.HandleFunc("GET /api/team/invites", s.handleListTeamInvites)
+	apiMux.HandleFunc("POST /api/team/invites", s.handleCreateTeamInvite)
+	apiMux.HandleFunc("DELETE /api/team/invites/{inviteId}", s.handleRevokeTeamInvite)
 
 	apiMux.HandleFunc("GET /api/projects", s.handleListProjects)
 	apiMux.HandleFunc("POST /api/projects", s.handleCreateProject)
@@ -211,6 +220,31 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "auth_mode": string(s.cfg.AuthMode)})
 }
 
+func (s *Server) setSessionCookie(w http.ResponseWriter, rawToken string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    rawToken,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   s.cfg.CookieSecure,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(s.cfg.SessionTTL.Seconds()),
+	})
+}
+
+func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	setupRequired := false
+	if s.cfg.AuthMode == AuthTeam {
+		if req, err := s.svc.SetupRequired(r.Context()); err == nil {
+			setupRequired = req
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"auth_mode":      s.cfg.AuthMode,
+		"setup_required": setupRequired,
+	})
+}
+
 func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.AuthMode == AuthLocal {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -223,12 +257,22 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	}
 	c, err := r.Cookie(sessionCookieName)
 	if err != nil || c.Value == "" {
-		writeError(w, http.StatusUnauthorized, "not signed in")
+		setupRequired, _ := s.svc.SetupRequired(r.Context())
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error":          "not signed in",
+			"auth_mode":      AuthTeam,
+			"setup_required": setupRequired,
+		})
 		return
 	}
 	u, err := s.svc.ValidateSession(r.Context(), c.Value)
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, "invalid or expired session")
+		setupRequired, _ := s.svc.SetupRequired(r.Context())
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error":          "invalid or expired session",
+			"auth_mode":      AuthTeam,
+			"setup_required": setupRequired,
+		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -237,6 +281,158 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		"repos_dir":          s.svc.ReposDir(),
 		"managed_repos_only": s.svc.ManagedReposOnly(),
 	})
+}
+
+func (s *Server) handleInitialSetup(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AuthMode != AuthTeam {
+		writeError(w, http.StatusForbidden, "initial setup is only available in team mode")
+		return
+	}
+	if !verifySameOrigin(r) {
+		writeError(w, http.StatusForbidden, "cross-origin request rejected")
+		return
+	}
+	if !s.loginLimit.Allow(r) {
+		writeError(w, http.StatusTooManyRequests, "too many setup attempts; try again shortly")
+		return
+	}
+	var req struct {
+		SetupToken  string `json:"setup_token"`
+		Username    string `json:"username"`
+		DisplayName string `json:"display_name"`
+		Email       string `json:"email"`
+		Password    string `json:"password"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	u, rawToken, err := s.svc.CompleteInitialSetup(r.Context(), req.SetupToken, req.Username, req.DisplayName, req.Email, req.Password, s.cfg.SessionTTL)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	s.setSessionCookie(w, rawToken)
+	writeJSON(w, http.StatusCreated, map[string]any{"user": u})
+}
+
+func (s *Server) handleInspectInvite(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AuthMode != AuthTeam {
+		writeError(w, http.StatusNotFound, "invites are only available in team mode")
+		return
+	}
+	if !s.loginLimit.Allow(r) {
+		writeError(w, http.StatusTooManyRequests, "too many requests; try again shortly")
+		return
+	}
+	inv, err := s.svc.InspectInvite(r.Context(), r.PathValue("token"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"email":      inv.Email,
+		"role":       inv.Role,
+		"expires_at": inv.ExpiresAt,
+	})
+}
+
+func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AuthMode != AuthTeam {
+		writeError(w, http.StatusForbidden, "invites are only available in team mode")
+		return
+	}
+	if !verifySameOrigin(r) {
+		writeError(w, http.StatusForbidden, "cross-origin request rejected")
+		return
+	}
+	if !s.loginLimit.Allow(r) {
+		writeError(w, http.StatusTooManyRequests, "too many attempts; try again shortly")
+		return
+	}
+	var req struct {
+		Token       string `json:"token"`
+		Username    string `json:"username"`
+		DisplayName string `json:"display_name"`
+		Email       string `json:"email"`
+		Password    string `json:"password"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	u, rawToken, err := s.svc.AcceptInvite(r.Context(), req.Token, req.Username, req.DisplayName, req.Email, req.Password, s.cfg.SessionTTL)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	s.setSessionCookie(w, rawToken)
+	writeJSON(w, http.StatusCreated, map[string]any{"user": u})
+}
+
+func (s *Server) handleListTeamUsers(w http.ResponseWriter, r *http.Request) {
+	actor, _ := r.Context().Value(userCtxKey).(store.User)
+	users, err := s.svc.ListUsers(r.Context(), actor)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, users)
+}
+
+func (s *Server) handleDeleteTeamUser(w http.ResponseWriter, r *http.Request) {
+	actor, _ := r.Context().Value(userCtxKey).(store.User)
+	if err := s.svc.DeleteUser(r.Context(), actor, r.PathValue("userId")); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleListTeamInvites(w http.ResponseWriter, r *http.Request) {
+	actor, _ := r.Context().Value(userCtxKey).(store.User)
+	invites, err := s.svc.ListInvites(r.Context(), actor)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, invites)
+}
+
+func (s *Server) handleCreateTeamInvite(w http.ResponseWriter, r *http.Request) {
+	actor, _ := r.Context().Value(userCtxKey).(store.User)
+	var req struct {
+		Email        string `json:"email"`
+		Role         string `json:"role"`
+		ExpiresHours int    `json:"expires_hours"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	ttl := 72 * time.Hour
+	if req.ExpiresHours > 0 {
+		ttl = time.Duration(req.ExpiresHours) * time.Hour
+	}
+	inv, rawToken, err := s.svc.CreateInvite(r.Context(), actor, req.Email, req.Role, ttl)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"invite":      inv,
+		"token":       rawToken,
+		"invite_path": "/invite/" + rawToken,
+	})
+}
+
+func (s *Server) handleRevokeTeamInvite(w http.ResponseWriter, r *http.Request) {
+	actor, _ := r.Context().Value(userCtxKey).(store.User)
+	if err := s.svc.RevokeInvite(r.Context(), actor, r.PathValue("inviteId")); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -261,15 +457,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    rawToken,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   s.cfg.CookieSecure,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(s.cfg.SessionTTL.Seconds()),
-	})
+	s.setSessionCookie(w, rawToken)
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})
 }
 

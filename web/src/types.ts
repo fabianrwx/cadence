@@ -32,6 +32,18 @@ export interface User {
   email: string
   avatar_initials: string
   role: string
+  created_at?: string
+}
+
+export interface UserInvite {
+  id: string
+  email: string
+  role: string
+  created_by_user_id: string
+  expires_at: string
+  used_at: string
+  used_by_user_id: string
+  created_at: string
 }
 
 export interface Project {

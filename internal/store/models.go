@@ -30,6 +30,18 @@ type Session struct {
 	CreatedAt string `json:"created_at"`
 }
 
+type UserInvite struct {
+	ID              string `json:"id"`
+	TokenHash       string `json:"-"`
+	Email           string `json:"email"`
+	Role            string `json:"role"`
+	CreatedByUserID string `json:"created_by_user_id"`
+	ExpiresAt       string `json:"expires_at"`
+	UsedAt          string `json:"used_at"`
+	UsedByUserID    string `json:"used_by_user_id"`
+	CreatedAt       string `json:"created_at"`
+}
+
 type Project struct {
 	ID                     string              `json:"id"`
 	Key                    string              `json:"key"`

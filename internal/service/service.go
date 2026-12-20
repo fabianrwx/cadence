@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -41,6 +42,9 @@ type Service struct {
 	encKey           []byte
 	reposDir         string
 	managedReposOnly bool
+
+	setupMu        sync.Mutex
+	setupTokenHash string
 }
 
 // New creates a shared Service instance.
@@ -91,34 +95,318 @@ func (s *Service) EnsureLocalUser(ctx context.Context) (store.User, error) {
 	})
 }
 
-func (s *Service) RegisterUser(ctx context.Context, username, displayName, email, password, role string) (store.User, error) {
-	username = strings.ToLower(strings.TrimSpace(username))
-	displayName = strings.TrimSpace(displayName)
-	if len(username) < 2 {
-		return store.User{}, fmt.Errorf("%w: username must be at least 2 characters", ErrValidation)
+func validateNewUserInput(username, displayName, password string) (normUser, normDisplay string, err error) {
+	normUser = strings.ToLower(strings.TrimSpace(username))
+	normDisplay = strings.TrimSpace(displayName)
+	if len(normUser) < 2 || len(normUser) > 64 {
+		return "", "", fmt.Errorf("%w: username must be 2-64 characters", ErrValidation)
+	}
+	for _, ch := range normUser {
+		if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-') {
+			return "", "", fmt.Errorf("%w: username may only contain lowercase letters, numbers, '.', '_', and '-'", ErrValidation)
+		}
 	}
 	if len(password) < 8 {
-		return store.User{}, fmt.Errorf("%w: password must be at least 8 characters", ErrValidation)
+		return "", "", fmt.Errorf("%w: password must be at least 8 characters", ErrValidation)
 	}
-	if displayName == "" {
-		displayName = username
+	if normDisplay == "" {
+		normDisplay = normUser
+	}
+	return normUser, normDisplay, nil
+}
+
+func (s *Service) issueSession(ctx context.Context, userID string, ttl time.Duration) (string, error) {
+	raw, hashed, err := auth.NewOpaqueToken()
+	if err != nil {
+		return "", err
+	}
+	if ttl <= 0 {
+		ttl = 7 * 24 * time.Hour
+	}
+	if err := s.store.CreateSession(ctx, store.Session{
+		TokenHash: hashed,
+		UserID:    userID,
+		ExpiresAt: time.Now().UTC().Add(ttl).Format(time.RFC3339Nano),
+	}); err != nil {
+		return "", err
+	}
+	return raw, nil
+}
+
+// EnsureSetupToken generates an in-memory one-time admin setup token when no
+// users exist yet. Returns ("", false, nil) once any user is present.
+func (s *Service) EnsureSetupToken(ctx context.Context) (rawToken string, needed bool, err error) {
+	count, err := s.store.CountUsers(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
+	if count > 0 {
+		s.setupTokenHash = ""
+		return "", false, nil
+	}
+	raw, hashed, err := auth.NewOpaqueToken()
+	if err != nil {
+		return "", false, err
+	}
+	s.setupTokenHash = hashed
+	return raw, true, nil
+}
+
+// SetupRequired reports whether the instance has zero users and an active
+// one-time startup setup token awaiting initial admin creation.
+func (s *Service) SetupRequired(ctx context.Context) (bool, error) {
+	count, err := s.store.CountUsers(ctx)
+	if err != nil {
+		return false, err
+	}
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
+	if count > 0 {
+		s.setupTokenHash = ""
+		return false, nil
+	}
+	return s.setupTokenHash != "", nil
+}
+
+// CompleteInitialSetup verifies the one-time startup token in constant time,
+// atomically creates the first admin user, invalidates the setup token, and
+// issues a signed-in session token.
+func (s *Service) CompleteInitialSetup(ctx context.Context, setupToken, username, displayName, email, password string, ttl time.Duration) (store.User, string, error) {
+	s.setupMu.Lock()
+	expectedHash := s.setupTokenHash
+	s.setupMu.Unlock()
+
+	if expectedHash == "" {
+		return store.User{}, "", fmt.Errorf("%w: initial setup is not active", ErrForbidden)
+	}
+	provided := strings.TrimSpace(setupToken)
+	if provided == "" || !auth.ConstantTimeEqual(auth.HashToken(provided), expectedHash) {
+		return store.User{}, "", fmt.Errorf("%w: invalid one-time setup token", ErrUnauthorized)
+	}
+
+	normUser, normDisplay, err := validateNewUserInput(username, displayName, password)
+	if err != nil {
+		return store.User{}, "", err
+	}
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		return store.User{}, "", err
+	}
+
+	u, err := s.store.CreateInitialAdminUser(ctx, store.User{
+		ID:             uuid.NewString(),
+		Username:       normUser,
+		DisplayName:    normDisplay,
+		Email:          strings.TrimSpace(email),
+		AvatarInitials: initialsOf(normDisplay),
+		PasswordHash:   hash,
+		Role:           "admin",
+	})
+	if err != nil {
+		return store.User{}, "", err
+	}
+
+	// Permanently invalidate the in-memory setup token once the first admin exists.
+	s.setupMu.Lock()
+	s.setupTokenHash = ""
+	s.setupMu.Unlock()
+
+	rawSess, err := s.issueSession(ctx, u.ID, ttl)
+	if err != nil {
+		return store.User{}, "", err
+	}
+	if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+		ID:        uuid.NewString(),
+		ActorType: "user",
+		ActorID:   u.Username,
+		Action:    "auth_initial_setup",
+		Result:    "allowed",
+		Reason:    "created initial admin account via one-time startup token",
+	}); auditErr != nil {
+		return store.User{}, "", fmt.Errorf("record initial setup audit: %w", auditErr)
+	}
+	return u, rawSess, nil
+}
+
+// CreateInvite creates a single-use, expiring team invite token (admin-only).
+// The raw token is returned once and only its SHA-256 hash is persisted.
+func (s *Service) CreateInvite(ctx context.Context, actor store.User, email, role string, ttl time.Duration) (store.UserInvite, string, error) {
+	if actor.Role != "admin" {
+		return store.UserInvite{}, "", fmt.Errorf("%w: admin role required to invite teammates", ErrForbidden)
+	}
+	role = strings.ToLower(strings.TrimSpace(role))
+	if role == "" {
+		role = "member"
+	}
+	if role != "admin" && role != "member" {
+		return store.UserInvite{}, "", fmt.Errorf("%w: role must be 'admin' or 'member'", ErrValidation)
+	}
+	if ttl <= 0 {
+		ttl = 72 * time.Hour
+	}
+	if ttl > 30*24*time.Hour {
+		ttl = 30 * 24 * time.Hour
+	}
+
+	raw, hashed, err := auth.NewOpaqueToken()
+	if err != nil {
+		return store.UserInvite{}, "", err
+	}
+	inv, err := s.store.CreateUserInvite(ctx, store.UserInvite{
+		ID:              uuid.NewString(),
+		TokenHash:       hashed,
+		Email:           strings.TrimSpace(email),
+		Role:            role,
+		CreatedByUserID: actor.ID,
+		ExpiresAt:       time.Now().UTC().Add(ttl).Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		return store.UserInvite{}, "", err
+	}
+	if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+		ID:        uuid.NewString(),
+		ActorType: "user",
+		ActorID:   actor.Username,
+		Action:    "auth_invite_create",
+		Result:    "allowed",
+		Reason:    fmt.Sprintf("invited role=%s email=%s", inv.Role, inv.Email),
+	}); auditErr != nil {
+		return store.UserInvite{}, "", fmt.Errorf("record invite audit: %w", auditErr)
+	}
+	return inv, raw, nil
+}
+
+// InspectInvite returns public metadata for an unused, unexpired invite token.
+func (s *Service) InspectInvite(ctx context.Context, rawToken string) (store.UserInvite, error) {
+	rawToken = strings.TrimSpace(rawToken)
+	if rawToken == "" {
+		return store.UserInvite{}, store.ErrNotFound
+	}
+	return s.store.GetPendingInviteByTokenHash(ctx, auth.HashToken(rawToken))
+}
+
+// AcceptInvite atomically consumes a single-use invite token, creates the
+// teammate's user account, and issues a signed-in session token.
+func (s *Service) AcceptInvite(ctx context.Context, rawToken, username, displayName, email, password string, ttl time.Duration) (store.User, string, error) {
+	rawToken = strings.TrimSpace(rawToken)
+	if rawToken == "" {
+		return store.User{}, "", fmt.Errorf("%w: invite token is required", ErrUnauthorized)
+	}
+	tokenHash := auth.HashToken(rawToken)
+	// Fast fail before expensive Argon2id hashing if invite is invalid/expired/used.
+	if _, err := s.store.GetPendingInviteByTokenHash(ctx, tokenHash); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.User{}, "", fmt.Errorf("%w: invite link is invalid, expired, or already used", ErrUnauthorized)
+		}
+		return store.User{}, "", err
+	}
+
+	normUser, normDisplay, err := validateNewUserInput(username, displayName, password)
+	if err != nil {
+		return store.User{}, "", err
+	}
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		return store.User{}, "", err
+	}
+
+	u, err := s.store.ConsumeInviteAndCreateUser(ctx, tokenHash, store.User{
+		ID:             uuid.NewString(),
+		Username:       normUser,
+		DisplayName:    normDisplay,
+		Email:          strings.TrimSpace(email),
+		AvatarInitials: initialsOf(normDisplay),
+		PasswordHash:   hash,
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.User{}, "", fmt.Errorf("%w: invite link is invalid, expired, or already used", ErrUnauthorized)
+		}
+		return store.User{}, "", err
+	}
+
+	rawSess, err := s.issueSession(ctx, u.ID, ttl)
+	if err != nil {
+		return store.User{}, "", err
+	}
+	if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+		ID:        uuid.NewString(),
+		ActorType: "user",
+		ActorID:   u.Username,
+		Action:    "auth_invite_accept",
+		Result:    "allowed",
+		Reason:    "registered account via single-use invite (role=" + u.Role + ")",
+	}); auditErr != nil {
+		return store.User{}, "", fmt.Errorf("record invite accept audit: %w", auditErr)
+	}
+	return u, rawSess, nil
+}
+
+func (s *Service) ListUsers(ctx context.Context, actor store.User) ([]store.User, error) {
+	if actor.Role != "admin" {
+		return nil, fmt.Errorf("%w: admin role required", ErrForbidden)
+	}
+	return s.store.ListUsers(ctx)
+}
+
+func (s *Service) ListInvites(ctx context.Context, actor store.User) ([]store.UserInvite, error) {
+	if actor.Role != "admin" {
+		return nil, fmt.Errorf("%w: admin role required", ErrForbidden)
+	}
+	return s.store.ListUserInvites(ctx)
+}
+
+func (s *Service) RevokeInvite(ctx context.Context, actor store.User, inviteID string) error {
+	if actor.Role != "admin" {
+		return fmt.Errorf("%w: admin role required", ErrForbidden)
+	}
+	return s.store.DeleteUserInvite(ctx, inviteID)
+}
+
+func (s *Service) DeleteUser(ctx context.Context, actor store.User, targetUserID string) error {
+	if actor.Role != "admin" {
+		return fmt.Errorf("%w: admin role required", ErrForbidden)
+	}
+	if actor.ID == targetUserID {
+		return fmt.Errorf("%w: you cannot delete your own account", ErrValidation)
+	}
+	return s.store.DeleteUser(ctx, targetUserID)
+}
+
+func (s *Service) RegisterUser(ctx context.Context, username, displayName, email, password, role string) (store.User, error) {
+	normUser, normDisplay, err := validateNewUserInput(username, displayName, password)
+	if err != nil {
+		return store.User{}, err
 	}
 	if role == "" {
 		role = "admin"
+	}
+	if role != "admin" && role != "member" {
+		return store.User{}, fmt.Errorf("%w: role must be 'admin' or 'member'", ErrValidation)
 	}
 	hash, err := auth.HashPassword(password)
 	if err != nil {
 		return store.User{}, err
 	}
-	return s.store.CreateUser(ctx, store.User{
+	u, err := s.store.CreateUser(ctx, store.User{
 		ID:             uuid.NewString(),
-		Username:       username,
-		DisplayName:    displayName,
+		Username:       normUser,
+		DisplayName:    normDisplay,
 		Email:          strings.TrimSpace(email),
-		AvatarInitials: initialsOf(displayName),
+		AvatarInitials: initialsOf(normDisplay),
 		PasswordHash:   hash,
 		Role:           role,
 	})
+	if err != nil {
+		return store.User{}, err
+	}
+	// If an admin was created via CLI while a startup token existed, close setup.
+	s.setupMu.Lock()
+	s.setupTokenHash = ""
+	s.setupMu.Unlock()
+	return u, nil
 }
 
 func (s *Service) Login(ctx context.Context, username, password string, ttl time.Duration) (store.User, string, error) {
@@ -133,18 +421,8 @@ func (s *Service) Login(ctx context.Context, username, password string, ttl time
 	if err != nil || !ok {
 		return store.User{}, "", ErrUnauthorized
 	}
-	raw, hashed, err := auth.NewOpaqueToken()
+	raw, err := s.issueSession(ctx, u.ID, ttl)
 	if err != nil {
-		return store.User{}, "", err
-	}
-	if ttl <= 0 {
-		ttl = 7 * 24 * time.Hour
-	}
-	if err := s.store.CreateSession(ctx, store.Session{
-		TokenHash: hashed,
-		UserID:    u.ID,
-		ExpiresAt: time.Now().UTC().Add(ttl).Format(time.RFC3339Nano),
-	}); err != nil {
 		return store.User{}, "", err
 	}
 	return u, raw, nil

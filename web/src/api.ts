@@ -18,6 +18,7 @@ import type {
   ProjectDAG,
   SyncResult,
   User,
+  UserInvite,
   WorktreeInfo,
 } from './types'
 
@@ -41,14 +42,51 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getAuthStatus: () => request<{ auth_mode: string; setup_required: boolean }>('/api/auth/status'),
   getMe: () =>
     request<{ auth_mode: string; user: User; repos_dir?: string; managed_repos_only?: boolean }>('/api/auth/me'),
+  completeInitialSetup: (payload: {
+    setup_token: string
+    username: string
+    display_name: string
+    email: string
+    password: string
+  }) =>
+    request<{ user: User }>('/api/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  inspectInvite: (token: string) =>
+    request<{ email: string; role: string; expires_at: string }>(`/api/auth/invites/${encodeURIComponent(token)}`),
+  acceptInvite: (payload: {
+    token: string
+    username: string
+    display_name: string
+    email: string
+    password: string
+  }) =>
+    request<{ user: User }>('/api/auth/invites/accept', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   login: (username: string, password: string) =>
     request<{ user: User }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     }),
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  listTeamUsers: () => request<User[]>('/api/team/users'),
+  deleteTeamUser: (userId: string) =>
+    request<{ deleted: boolean }>(`/api/team/users/${userId}`, { method: 'DELETE' }),
+  listTeamInvites: () => request<UserInvite[]>('/api/team/invites'),
+  createTeamInvite: (payload: { email?: string; role: string; expires_hours?: number }) =>
+    request<{ invite: UserInvite; token: string; invite_path: string }>('/api/team/invites', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  revokeTeamInvite: (inviteId: string) =>
+    request<{ deleted: boolean }>(`/api/team/invites/${inviteId}`, { method: 'DELETE' }),
 
   listProjects: () => request<Project[]>('/api/projects'),
   createProject: (payload: Record<string, unknown>) =>

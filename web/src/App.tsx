@@ -8,6 +8,7 @@ import {
   FileText,
   GitMerge,
   Inbox,
+  KeyRound,
   KanbanSquare,
   ListTodo,
   LogOut,
@@ -16,7 +17,10 @@ import {
   Plus,
   Search,
   Settings,
+  ShieldCheck,
   Sun,
+  UserPlus,
+  Users,
   Wifi,
   WifiOff,
 } from 'lucide-react'
@@ -29,7 +33,15 @@ import { EpicsDagView } from './components/EpicsDagView'
 import { InsightsView } from './components/InsightsView'
 import { IssueDetailModal } from './components/IssueDetailModal'
 import { AgentsView, DeliveryView, InboxView, SettingsView } from './components/SecondaryViews'
+import { TeamModal } from './components/TeamModal'
 import type { Issue, IssueStatus } from './types'
+
+function extractInviteTokenFromURL(): string {
+  const pathMatch = window.location.pathname.match(/^\/invite\/([^/?#]+)/)
+  if (pathMatch?.[1]) return decodeURIComponent(pathMatch[1])
+  const qp = new URLSearchParams(window.location.search).get('invite')
+  return qp ? qp.trim() : ''
+}
 
 type NavView = 'board' | 'backlog' | 'issues' | 'epics' | 'inbox' | 'delivery' | 'agents' | 'insights' | 'settings'
 
@@ -42,7 +54,9 @@ export function App() {
   const [selectedIssueKey, setSelectedIssueKey] = useState<string | null>(null)
   const [createIssueStatus, setCreateIssueStatus] = useState<IssueStatus | null>(null)
   const [showCreateProject, setShowCreateProject] = useState(false)
+  const [showTeamModal, setShowTeamModal] = useState(false)
   const [showPalette, setShowPalette] = useState(false)
+  const [urlInviteToken, setUrlInviteToken] = useState(() => extractInviteTokenFromURL())
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
@@ -61,7 +75,18 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
-  const meQuery = useQuery({ queryKey: ['me'], queryFn: api.getMe, retry: false })
+  const authStatusQuery = useQuery({
+    queryKey: ['auth-status'],
+    queryFn: api.getAuthStatus,
+    retry: false,
+  })
+  const setupRequired = Boolean(authStatusQuery.data?.setup_required)
+  const meQuery = useQuery({
+    queryKey: ['me'],
+    queryFn: api.getMe,
+    retry: false,
+    enabled: authStatusQuery.isSuccess && !setupRequired && !urlInviteToken,
+  })
   const projectsQuery = useQuery({
     queryKey: ['projects'],
     queryFn: api.listProjects,
@@ -132,8 +157,25 @@ export function App() {
     (i) => i.needs_human || i.status === 'escalated' || i.merge_state === 'failed',
   ).length
 
-  if (meQuery.isError) {
-    return <TeamLoginScreen onLoggedIn={() => void qc.invalidateQueries({ queryKey: ['me'] })} />
+  if (setupRequired || urlInviteToken || meQuery.isError) {
+    return (
+      <TeamAuthScreen
+        setupRequired={setupRequired}
+        initialInviteToken={urlInviteToken}
+        onAuthenticated={() => {
+          if (urlInviteToken) {
+            setUrlInviteToken('')
+            window.history.replaceState({}, '', '/')
+          }
+          void qc.invalidateQueries({ queryKey: ['auth-status'] })
+          void qc.invalidateQueries({ queryKey: ['me'] })
+        }}
+        onCancelInvite={() => {
+          setUrlInviteToken('')
+          window.history.replaceState({}, '', '/')
+        }}
+      />
+    )
   }
 
   return (
@@ -238,8 +280,18 @@ export function App() {
 
           {meQuery.data?.user && (
             <div className="flex items-center gap-1.5">
+              {meQuery.data.auth_mode === 'team' && meQuery.data.user.role === 'admin' && (
+                <button
+                  onClick={() => setShowTeamModal(true)}
+                  title="Manage team members and invite links"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-semibold border border-[var(--border-subtle)] hover:border-[var(--brand)] text-[var(--text-secondary)] hover:text-[var(--brand)]"
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Team</span>
+                </button>
+              )}
               <span
-                title={`${meQuery.data.user.display_name} (${meQuery.data.auth_mode} mode)`}
+                title={`${meQuery.data.user.display_name} (${meQuery.data.user.role} · ${meQuery.data.auth_mode} mode)`}
                 className="w-7 h-7 rounded-full bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900 inline-flex items-center justify-center text-[11px] font-bold"
               >
                 {meQuery.data.user.avatar_initials}
@@ -487,6 +539,10 @@ export function App() {
         />
       )}
 
+      {showTeamModal && meQuery.data?.user && (
+        <TeamModal currentUser={meQuery.data.user} onClose={() => setShowTeamModal(false)} />
+      )}
+
       {showPalette && activeKey && (
         <CommandPalette
           issues={issues}
@@ -557,55 +613,286 @@ function NavItem({
   )
 }
 
-function TeamLoginScreen({ onLoggedIn }: { onLoggedIn: () => void }) {
+function TeamAuthScreen({
+  setupRequired,
+  initialInviteToken,
+  onAuthenticated,
+  onCancelInvite,
+}: {
+  setupRequired: boolean
+  initialInviteToken: string
+  onAuthenticated: () => void
+  onCancelInvite: () => void
+}) {
+  const [mode, setMode] = useState<'setup' | 'invite' | 'login'>(() =>
+    initialInviteToken ? 'invite' : setupRequired ? 'setup' : 'login',
+  )
+  const [token, setToken] = useState(initialInviteToken)
   const [username, setUsername] = useState('')
+  const [displayName, setDisplayName] = useState('')
+  const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [err, setErr] = useState('')
-  const loginMut = useMutation({
-    mutationFn: () => api.login(username, password),
-    onSuccess: onLoggedIn,
+
+  useEffect(() => {
+    if (initialInviteToken) {
+      setMode('invite')
+      setToken(initialInviteToken)
+    } else if (setupRequired) {
+      setMode('setup')
+    } else if (mode === 'setup') {
+      setMode('login')
+    }
+  }, [initialInviteToken, setupRequired])
+
+  const inviteMeta = useQuery({
+    queryKey: ['inspect-invite', token],
+    queryFn: () => api.inspectInvite(token),
+    enabled: mode === 'invite' && token.trim().length >= 16,
+    retry: false,
+  })
+
+  useEffect(() => {
+    if (inviteMeta.data?.email && !email) {
+      setEmail(inviteMeta.data.email)
+    }
+  }, [inviteMeta.data?.email])
+
+  const setupMut = useMutation({
+    mutationFn: () =>
+      api.completeInitialSetup({
+        setup_token: token.trim(),
+        username: username.trim(),
+        display_name: displayName.trim(),
+        email: email.trim(),
+        password,
+      }),
+    onSuccess: onAuthenticated,
     onError: (e: Error) => setErr(e.message),
   })
+
+  const inviteMut = useMutation({
+    mutationFn: () =>
+      api.acceptInvite({
+        token: token.trim(),
+        username: username.trim(),
+        display_name: displayName.trim(),
+        email: email.trim(),
+        password,
+      }),
+    onSuccess: onAuthenticated,
+    onError: (e: Error) => setErr(e.message),
+  })
+
+  const loginMut = useMutation({
+    mutationFn: () => api.login(username.trim(), password),
+    onSuccess: onAuthenticated,
+    onError: (e: Error) => setErr(e.message),
+  })
+
+  const isPending = setupMut.isPending || inviteMut.isPending || loginMut.isPending
 
   return (
     <div className="h-screen w-screen flex items-center justify-center bg-[var(--bg-subtle)] p-4">
       <form
         onSubmit={(e) => {
           e.preventDefault()
-          loginMut.mutate()
+          setErr('')
+          if (mode === 'setup') setupMut.mutate()
+          else if (mode === 'invite') inviteMut.mutate()
+          else loginMut.mutate()
         }}
-        className="w-full max-w-sm rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-6 shadow-lg space-y-4 text-xs"
+        className="w-full max-w-md rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-6 shadow-lg space-y-4 text-xs"
       >
         <div className="text-center space-y-1">
           <div className="w-9 h-9 rounded-lg bg-[var(--brand)] text-white inline-flex items-center justify-center font-black text-base">
             C
           </div>
-          <h1 className="text-base font-bold">Sign in to Cadence</h1>
-          <p className="text-[var(--text-muted)]">Team mode authentication</p>
+          <h1 className="text-base font-bold text-[var(--text-primary)]">
+            {mode === 'setup'
+              ? 'First-Run Admin Setup'
+              : mode === 'invite'
+                ? 'Accept Team Invitation'
+                : 'Sign in to Cadence'}
+          </h1>
+          <p className="text-[var(--text-muted)]">
+            {mode === 'setup'
+              ? 'Paste the one-time setup token from your server startup logs to create the initial admin account.'
+              : mode === 'invite'
+                ? 'Choose your username and password to join this Cadence workspace.'
+                : 'Team mode authentication'}
+          </p>
         </div>
-        {err && <div className="p-2 rounded bg-red-50 text-red-700">{err}</div>}
-        <input
-          required
-          value={username}
-          onChange={(e) => setUsername(e.target.value)}
-          placeholder="Username"
-          className="w-full px-3 py-2 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)]"
-        />
-        <input
-          required
-          type="password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          placeholder="Password"
-          className="w-full px-3 py-2 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)]"
-        />
+
+        {mode === 'setup' && (
+          <div className="flex items-start gap-2 p-3 rounded border border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-200">
+            <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              Check your container or terminal logs for <strong className="font-mono">One-time admin setup token</strong>. It expires immediately after creating your admin user.
+            </span>
+          </div>
+        )}
+
+        {mode === 'invite' && inviteMeta.isSuccess && (
+          <div className="flex items-center gap-2 p-2.5 rounded border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300">
+            <UserPlus className="w-4 h-4 shrink-0" />
+            <span>
+              Valid single-use invite for role <strong className="uppercase">{inviteMeta.data.role}</strong>
+              {inviteMeta.data.email ? ` (${inviteMeta.data.email})` : ''}.
+            </span>
+          </div>
+        )}
+
+        {mode === 'invite' && inviteMeta.isError && (
+          <div className="p-2.5 rounded border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300">
+            This invite token is invalid, expired, or has already been used.
+          </div>
+        )}
+
+        {err && (
+          <div className="p-2.5 rounded border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300">
+            {err}
+          </div>
+        )}
+
+        {(mode === 'setup' || mode === 'invite') && (
+          <div>
+            <label htmlFor="auth-token" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+              {mode === 'setup' ? 'One-Time Setup Token *' : 'Invite Token *'}
+            </label>
+            <div className="relative">
+              <KeyRound className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-2.5" />
+              <input
+                id="auth-token"
+                name="token"
+                required
+                autoFocus={mode === 'setup' || !initialInviteToken}
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+                placeholder="Paste token..."
+                autoComplete="off"
+                className="w-full font-mono pl-8 pr-3 py-2 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] focus:border-[var(--brand)] focus:outline-none"
+              />
+            </div>
+          </div>
+        )}
+
+        <div>
+          <label htmlFor="auth-username" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+            Username *
+          </label>
+          <input
+            id="auth-username"
+            name="username"
+            required
+            autoFocus={mode === 'login' || (mode === 'invite' && Boolean(initialInviteToken))}
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            placeholder={mode === 'login' ? 'username' : 'e.g., alex'}
+            autoComplete="username"
+            className="w-full px-3 py-2 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] focus:border-[var(--brand)] focus:outline-none"
+          />
+        </div>
+
+        {(mode === 'setup' || mode === 'invite') && (
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="auth-display-name" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+                Display Name
+              </label>
+              <input
+                id="auth-display-name"
+                name="display_name"
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                placeholder="Alex Rivera"
+                autoComplete="name"
+                className="w-full px-3 py-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] focus:border-[var(--brand)] focus:outline-none"
+              />
+            </div>
+            <div>
+              <label htmlFor="auth-email" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+                Email
+              </label>
+              <input
+                id="auth-email"
+                name="email"
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="alex@company.com"
+                autoComplete="email"
+                className="w-full px-3 py-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] focus:border-[var(--brand)] focus:outline-none"
+              />
+            </div>
+          </div>
+        )}
+
+        <div>
+          <label htmlFor="auth-password" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+            Password *{mode !== 'login' && ' (min 8 chars)'}
+          </label>
+          <input
+            id="auth-password"
+            name="password"
+            required
+            minLength={mode === 'login' ? 1 : 8}
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="••••••••••••"
+            autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+            className="w-full px-3 py-2 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] focus:border-[var(--brand)] focus:outline-none"
+          />
+        </div>
+
         <button
           type="submit"
-          disabled={loginMut.isPending}
-          className="w-full py-2 rounded bg-[var(--brand)] text-white font-semibold hover:bg-[var(--brand-hover)]"
+          disabled={isPending}
+          className="w-full py-2 rounded bg-[var(--brand)] text-white font-semibold hover:bg-[var(--brand-hover)] disabled:opacity-40"
         >
-          Sign In
+          {isPending
+            ? mode === 'setup'
+              ? 'Creating Admin Account...'
+              : mode === 'invite'
+                ? 'Creating Account...'
+                : 'Signing In...'
+            : mode === 'setup'
+              ? 'Create Admin Account'
+              : mode === 'invite'
+                ? 'Join Workspace'
+                : 'Sign In'}
         </button>
+
+        {!setupRequired && (
+          <div className="text-center pt-1">
+            {mode === 'login' ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setErr('')
+                  setMode('invite')
+                }}
+                className="text-[11px] text-[var(--brand)] hover:underline"
+              >
+                Have an invite token? Create your account
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setErr('')
+                  setToken('')
+                  onCancelInvite()
+                  setMode('login')
+                }}
+                className="text-[11px] text-[var(--brand)] hover:underline"
+              >
+                Back to Sign In
+              </button>
+            )}
+          </div>
+        )}
       </form>
     </div>
   )

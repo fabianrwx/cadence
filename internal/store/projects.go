@@ -25,7 +25,205 @@ func (s *Store) CreateUser(ctx context.Context, u User) (User, error) {
 		u.ID, u.Username, u.DisplayName, u.Email, u.AvatarInitials, u.PasswordHash, u.Role, u.CreatedAt,
 	)
 	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return User{}, fmt.Errorf("%w: username already exists", ErrConflict)
+		}
 		return User{}, fmt.Errorf("store: create user: %w", err)
+	}
+	return u, nil
+}
+
+// CreateInitialAdminUser atomically creates the very first admin user only when
+// the users table is empty. Returns ErrConflict if any user already exists.
+func (s *Store) CreateInitialAdminUser(ctx context.Context, u User) (User, error) {
+	if u.CreatedAt == "" {
+		u.CreatedAt = nowUTC()
+	}
+	u.Role = "admin"
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return User{}, fmt.Errorf("store: begin initial admin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
+		return User{}, fmt.Errorf("store: count users: %w", err)
+	}
+	if count > 0 {
+		return User{}, fmt.Errorf("%w: initial setup already completed", ErrConflict)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO users (id, username, display_name, email, avatar_initials, password_hash, role, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		u.ID, u.Username, u.DisplayName, u.Email, u.AvatarInitials, u.PasswordHash, u.Role, u.CreatedAt,
+	); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return User{}, fmt.Errorf("%w: username already exists", ErrConflict)
+		}
+		return User{}, fmt.Errorf("store: insert initial admin: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return User{}, fmt.Errorf("store: commit initial admin: %w", err)
+	}
+	return u, nil
+}
+
+func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, username, display_name, email, avatar_initials, password_hash, role, created_at
+		FROM users ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]User, 0)
+	for rows.Next() {
+		var u User
+		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.AvatarInitials, &u.PasswordHash, &u.Role, &u.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteUser(ctx context.Context, userID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// --- User Invites ---
+
+func (s *Store) CreateUserInvite(ctx context.Context, inv UserInvite) (UserInvite, error) {
+	if inv.CreatedAt == "" {
+		inv.CreatedAt = nowUTC()
+	}
+	if inv.Role == "" {
+		inv.Role = "member"
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO user_invites (id, token_hash, email, role, created_by_user_id, expires_at, used_at, used_by_user_id, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		inv.ID, inv.TokenHash, inv.Email, inv.Role, nullStr(inv.CreatedByUserID), inv.ExpiresAt, inv.UsedAt, nullStr(inv.UsedByUserID), inv.CreatedAt,
+	)
+	if err != nil {
+		return UserInvite{}, fmt.Errorf("store: create user invite: %w", err)
+	}
+	return inv, nil
+}
+
+func (s *Store) ListUserInvites(ctx context.Context) ([]UserInvite, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, token_hash, email, role, COALESCE(created_by_user_id, ''), expires_at, used_at, COALESCE(used_by_user_id, ''), created_at
+		FROM user_invites ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]UserInvite, 0)
+	for rows.Next() {
+		var inv UserInvite
+		if err := rows.Scan(&inv.ID, &inv.TokenHash, &inv.Email, &inv.Role, &inv.CreatedByUserID, &inv.ExpiresAt, &inv.UsedAt, &inv.UsedByUserID, &inv.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, inv)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetPendingInviteByTokenHash(ctx context.Context, tokenHash string) (UserInvite, error) {
+	var inv UserInvite
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, token_hash, email, role, COALESCE(created_by_user_id, ''), expires_at, used_at, COALESCE(used_by_user_id, ''), created_at
+		FROM user_invites
+		WHERE token_hash = ? AND used_at = '' AND expires_at > ?`,
+		tokenHash, nowUTC(),
+	).Scan(&inv.ID, &inv.TokenHash, &inv.Email, &inv.Role, &inv.CreatedByUserID, &inv.ExpiresAt, &inv.UsedAt, &inv.UsedByUserID, &inv.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return UserInvite{}, ErrNotFound
+	}
+	return inv, err
+}
+
+func (s *Store) DeleteUserInvite(ctx context.Context, inviteID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM user_invites WHERE id = ?`, inviteID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ConsumeInviteAndCreateUser atomically validates an unused, unexpired invite,
+// creates the user with the invite's role, and marks the invite consumed in a
+// single short SQLite transaction.
+func (s *Store) ConsumeInviteAndCreateUser(ctx context.Context, tokenHash string, u User) (User, error) {
+	now := nowUTC()
+	if u.CreatedAt == "" {
+		u.CreatedAt = now
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return User{}, fmt.Errorf("store: begin invite accept tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var inviteID, inviteRole, inviteEmail string
+	err = tx.QueryRowContext(ctx, `
+		SELECT id, role, email FROM user_invites
+		WHERE token_hash = ? AND used_at = '' AND expires_at > ?`,
+		tokenHash, now,
+	).Scan(&inviteID, &inviteRole, &inviteEmail)
+	if errors.Is(err, sql.ErrNoRows) {
+		return User{}, ErrNotFound
+	}
+	if err != nil {
+		return User{}, fmt.Errorf("store: lookup invite: %w", err)
+	}
+
+	u.Role = inviteRole
+	if u.Email == "" && inviteEmail != "" {
+		u.Email = inviteEmail
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO users (id, username, display_name, email, avatar_initials, password_hash, role, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		u.ID, u.Username, u.DisplayName, u.Email, u.AvatarInitials, u.PasswordHash, u.Role, u.CreatedAt,
+	); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return User{}, fmt.Errorf("%w: username already exists", ErrConflict)
+		}
+		return User{}, fmt.Errorf("store: insert invited user: %w", err)
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE user_invites SET used_at = ?, used_by_user_id = ?
+		WHERE id = ? AND used_at = ''`,
+		now, u.ID, inviteID,
+	)
+	if err != nil {
+		return User{}, fmt.Errorf("store: mark invite consumed: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return User{}, fmt.Errorf("%w: invite already used", ErrConflict)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return User{}, fmt.Errorf("store: commit invite accept: %w", err)
 	}
 	return u, nil
 }

@@ -25,8 +25,11 @@ COPY --from=go-builder /out/cadence /usr/local/bin/cadence
 
 USER cadence
 ENV CADENCE_DATA_DIR=/data
+ENV CADENCE_AUTH_MODE=team
+ENV CADENCE_COOKIE_SECURE=true
+ENV PORT=8080
 EXPOSE 8080
 VOLUME ["/data"]
 
 ENTRYPOINT ["/usr/local/bin/cadence"]
-CMD ["serve", "--addr", "0.0.0.0:8080", "--auth", "team"]
+CMD ["serve"]

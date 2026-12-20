@@ -85,12 +85,38 @@ func defaultDataDir() string {
 	return ".cadence"
 }
 
+func defaultAddr() string {
+	if env := strings.TrimSpace(os.Getenv("CADENCE_ADDR")); env != "" {
+		return env
+	}
+	if port := strings.TrimSpace(os.Getenv("PORT")); port != "" {
+		return "0.0.0.0:" + port
+	}
+	return "127.0.0.1:8080"
+}
+
+func defaultAuthMode() string {
+	if env := strings.TrimSpace(os.Getenv("CADENCE_AUTH_MODE")); env != "" {
+		return env
+	}
+	return "local"
+}
+
+func defaultCookieSecure() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("CADENCE_COOKIE_SECURE"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	addr := fs.String("addr", "127.0.0.1:8080", "HTTP listen address")
+	addr := fs.String("addr", defaultAddr(), "HTTP listen address (or CADENCE_ADDR / PORT env var)")
 	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory for SQLite DB and credential.key")
-	authMode := fs.String("auth", "local", "Auth mode: local (single-user localhost) or team (multi-user sessions)")
-	cookieSecure := fs.Bool("cookie-secure", false, "Set Secure flag on session cookies (enable behind HTTPS)")
+	authMode := fs.String("auth", defaultAuthMode(), "Auth mode: local (single-user localhost) or team (multi-user sessions)")
+	cookieSecure := fs.Bool("cookie-secure", defaultCookieSecure(), "Set Secure flag on session cookies (enable behind HTTPS)")
 	seedDemo := fs.Bool("seed", false, "Seed a sample Enterprise project with epics, issues, and agents if empty")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -117,6 +143,20 @@ func runServe(args []string) error {
 	svc := service.New(st, bus, encKey)
 	svc.SetReposDir(filepath.Join(*dataDir, "repos"))
 	svc.SetManagedReposOnly(*authMode == "team")
+	if *authMode == "team" {
+		setupToken, needed, err := svc.EnsureSetupToken(ctx)
+		if err != nil {
+			return fmt.Errorf("init setup token: %w", err)
+		}
+		if needed {
+			log.Printf("================================================================")
+			log.Printf("Cadence first-run admin setup required (no users exist yet).")
+			log.Printf("One-time admin setup token: %s", setupToken)
+			log.Printf("Open Cadence in your browser and paste this token to create your")
+			log.Printf("initial admin account. This token is invalidated after one use.")
+			log.Printf("================================================================")
+		}
+	}
 	if *seedDemo {
 		if err := seedSampleProject(ctx, svc); err != nil {
 			log.Printf("seed warning: %v", err)
