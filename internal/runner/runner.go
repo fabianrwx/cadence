@@ -194,6 +194,48 @@ func ParseStreamLine(provider, line string) []StreamEvent {
 	evType := strings.ToLower(strVal(obj, "type"))
 	sessionID := strVal(obj, "session_id")
 
+	// Agy CLI emits {"event":"step_update","step_update":{...}} envelopes.
+	if strings.EqualFold(strVal(obj, "event"), "step_update") {
+		if su, ok := obj["step_update"].(map[string]any); ok {
+			convID := strVal(su, "conversation_id")
+			stepType := strings.ToLower(strVal(su, "step_type"))
+			state := strings.ToUpper(strVal(su, "state"))
+			var out []StreamEvent
+			if usage, ok := su["usage"].(map[string]any); ok {
+				if uEv, has := parseUsageMap(usage, 0, convID); has {
+					out = append(out, uEv)
+				}
+			}
+			switch stepType {
+			case "tool":
+				toolName := strVal(su, "tool_name")
+				if state == "ACTIVE" || state == "DONE" {
+					var paramsStr string
+					if ti, ok := su["tool_info"].(map[string]any); ok {
+						if p, ok := ti["parameters"]; ok {
+							b, _ := json.Marshal(p)
+							paramsStr = truncate(string(b), 350)
+						}
+					}
+					if state == "ACTIVE" {
+						out = append(out, StreamEvent{Kind: "tool_call", ToolName: toolName, ToolInput: paramsStr, SessionID: convID})
+					} else {
+						out = append(out, StreamEvent{Kind: "tool_result", ToolName: toolName, Text: "completed", SessionID: convID})
+					}
+				}
+			case "agent_response":
+				if txt := strings.TrimSpace(strVal(su, "text")); txt != "" {
+					out = append(out, StreamEvent{Kind: "message", Text: txt, SessionID: convID})
+				} else if state == "DONE" {
+					out = append(out, StreamEvent{Kind: "status", Text: "Agent turn completed", SessionID: convID})
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+
 	switch evType {
 	case "system":
 		return []StreamEvent{{
@@ -323,6 +365,9 @@ func parseUsageMap(m map[string]any, cost float64, sessionID string) (StreamEven
 	in := int64Val(m, "input_tokens")
 	out := int64Val(m, "output_tokens")
 	cache := int64Val(m, "cache_read_input_tokens")
+	if cache == 0 {
+		cache = int64Val(m, "cache_read_tokens")
+	}
 	if cache == 0 {
 		cache = int64Val(m, "cached_input_tokens")
 	}

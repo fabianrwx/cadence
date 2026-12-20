@@ -44,6 +44,16 @@ func TestParseClaudeStreamJSONAndManagerBudgetBreaker(t *testing.T) {
 		t.Fatalf("expected cost 0.42 + result message, got %+v", resEvs)
 	}
 
+	// Verify Agy step_update NDJSON parser extracts conversation_id, real token usage, and tool_call.
+	agyUsage := ParseStreamLine("agy", `{"event":"step_update","step_update":{"conversation_id":"conv-99","state":"DONE","step_type":"agent_response","usage":{"input_tokens":3777,"output_tokens":16816,"cache_read_tokens":18958}}}`)
+	if len(agyUsage) < 1 || agyUsage[0].SessionID != "conv-99" || agyUsage[0].TokensIn != 3777 || agyUsage[0].TokensOut != 16816 || agyUsage[0].CacheReadTokens != 18958 {
+		t.Fatalf("expected Agy usage+session parsed, got %+v", agyUsage)
+	}
+	agyTool := ParseStreamLine("agy", `{"event":"step_update","step_update":{"conversation_id":"conv-99","state":"ACTIVE","step_type":"tool","tool_name":"write_file","tool_info":{"parameters":{"Path":"dashboard.html"}}}}`)
+	if len(agyTool) != 1 || agyTool[0].Kind != "tool_call" || agyTool[0].ToolName != "write_file" {
+		t.Fatalf("expected Agy tool_call parsed, got %+v", agyTool)
+	}
+
 	// End-to-end real OS subprocess run using a tiny shell script emitting stream-json.
 	tmp := t.TempDir()
 	scriptPath := filepath.Join(tmp, "mock-claude.sh")

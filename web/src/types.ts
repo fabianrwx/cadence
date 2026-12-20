@@ -274,6 +274,7 @@ export interface PreviewInstance {
   issue_key?: string
   port?: number
   proxy_path?: string
+  direct_url?: string
   status: 'starting' | 'running' | 'failed' | 'stopped'
   error?: string
   started_at?: string

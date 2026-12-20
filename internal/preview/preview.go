@@ -27,6 +27,7 @@ type Instance struct {
 	Command   string `json:"command"`
 	Port      int    `json:"port"`
 	ProxyPath string `json:"proxy_path"`
+	DirectURL string `json:"direct_url"`
 	Status    string `json:"status"` // "starting" | "running" | "failed" | "stopped"
 	Error     string `json:"error,omitempty"`
 	StartedAt string `json:"started_at"`
@@ -95,6 +96,7 @@ func (m *Manager) Start(ctx context.Context, issueKey, workDir, command string) 
 		Command:   command,
 		Port:      port,
 		ProxyPath: "/previews/" + key + "/",
+		DirectURL: fmt.Sprintf("http://127.0.0.1:%d/", port),
 		Status:    "starting",
 		StartedAt: time.Now().UTC().Format(time.RFC3339),
 		cmd:       cmd,

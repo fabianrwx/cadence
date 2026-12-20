@@ -288,6 +288,8 @@ export function LivePreviewPane({ projectKey, issueKey }: { projectKey: string; 
 
   const inst = previewQuery.data
   const running = inst?.status === 'running'
+  const isLoopback = window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost'
+  const previewSrc = running ? ((isLoopback && inst.direct_url) || inst.proxy_path || '') : ''
   const annotations = annotationsQuery.data ?? []
   const frameWidth = viewport === 'mobile' ? '390px' : viewport === 'tablet' ? '768px' : '100%'
 
@@ -312,9 +314,9 @@ export function LivePreviewPane({ projectKey, issueKey }: { projectKey: string; 
             </button>
           )}
 
-          {running && inst.proxy_path && (
+          {running && previewSrc && (
             <a
-              href={inst.proxy_path}
+              href={previewSrc}
               target="_blank"
               rel="noreferrer"
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)]"
@@ -377,9 +379,9 @@ export function LivePreviewPane({ projectKey, issueKey }: { projectKey: string; 
           style={{ width: frameWidth }}
           className="relative h-[400px] bg-[var(--bg-canvas)] border border-[var(--border-strong)] rounded overflow-hidden shadow-sm transition-all"
         >
-          {running && inst.proxy_path ? (
+          {running && previewSrc ? (
             <iframe
-              src={inst.proxy_path}
+              src={previewSrc}
               title={`Preview ${issueKey}`}
               className="w-full h-full border-0 bg-white"
             />
