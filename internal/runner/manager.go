@@ -192,7 +192,8 @@ func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRu
 
 	prompt := strings.TrimSpace(in.Prompt)
 	if prompt == "" {
-		prompt = buildIssuePrompt(proj, iss, *ag, kind)
+		memories, _ := m.store.ListEffectiveMemories(ctx, proj.ID, 8)
+		prompt = buildIssuePrompt(proj, iss, *ag, kind, memories)
 	}
 
 	runID := uuid.NewString()
@@ -423,7 +424,7 @@ func (m *Manager) supervise(proj store.Project, iss store.Issue, ag store.Agent,
 	})
 }
 
-func buildIssuePrompt(proj store.Project, iss store.Issue, ag store.Agent, kind string) string {
+func buildIssuePrompt(proj store.Project, iss store.Issue, ag store.Agent, kind string, memories []store.Memory) string {
 	var b strings.Builder
 	if ag.SystemPrompt != "" {
 		b.WriteString(ag.SystemPrompt + "\n\n")
@@ -443,6 +444,13 @@ func buildIssuePrompt(proj store.Project, iss store.Issue, ag store.Agent, kind 
 				mark = "[x]"
 			}
 			fmt.Fprintf(&b, "- %s %s\n", mark, ac.Text)
+		}
+		b.WriteString("\n")
+	}
+	if len(memories) > 0 {
+		b.WriteString("Repository & Global Engineering Lessons (apply these):\n")
+		for _, m := range memories {
+			fmt.Fprintf(&b, "- [%s/%s] %s\n", m.Scope, m.Category, m.Lesson)
 		}
 		b.WriteString("\n")
 	}

@@ -1,0 +1,14 @@
+# Cadence Security Threat Model
+
+Every threat invariant below maps directly to an executable, `-race`-clean regression test.
+
+| ID | Threat | Defense Invariant | Regression Test |
+|---|---|---|---|
+| **T1** | Cross-host HTTP redirect replays stored Git PAT to attacker host | `vcs.GitAuthEnv` scopes `GIT_CONFIG_KEY_0` to `http.<scheme>://<host>/.extraHeader` with scrubbed `MinimalGitEnv`. | `internal/security.TestAdversarial_GitAuthRedirectDoesNotLeakCredentials` |
+| **T2** | Compromised/edited remote URL exfiltrates stored Git token to unapproved host | Fail-closed `hostallow.Contains` enforced before `CloneRepo`, `PushBranch`, and `broker.Serve`. Empty allowlist denies all. | `internal/security.TestAdversarial_HostAllowlistBlocksExfiltration` |
+| **T3** | Forged, wrong-host, or exhausted capability token abuses Git broker (or drops audit evidence) | SHA-256 hashed in-memory capabilities with TTL, max uses, failure lockout, host pinning, no agent-facing `revoke-all`, and nullable `audit_events.project_id` FK. | `internal/security.TestAdversarial_BrokerForgedHostMismatchLockoutAndAudit` |
+| **T4** | Stolen SQLite DB file reveals stored Git tokens or key rotation corrupts data | Dedicated versioned AES-256-GCM key (`v1:<keyid>:<b64>`), mode `0600` atomic write, `VACUUM INTO` pre-rotation backup, atomic idempotent `Reencrypt`. | `internal/security.TestAdversarial_KeyRotationAndBackupRestoreDrill` |
+| **T5** | Agent subprocess or test suite reads `CADENCE_CREDENTIAL_KEY` / `SESSION_SECRET` from `/proc/self/environ` | Explicit allowlist env scrubbing in `runner.ScrubbedEnv` and `vcs.DetectAndRunTests`. | `internal/runner.TestScrubbedEnvBlocksDaemonSecrets`, `internal/vcs.TestIntegrationWorktreeMergeRollbackAndDiffParser` |
+| **T6** | Unauthenticated API access, cross-origin CSRF, brute-force login, or XSS via weak CSP | Deny-by-default `team` auth gate, per-IP login rate limit, `SameSite=Lax` + `HttpOnly` + `Secure` cookies, same-origin check, strict CSP (`script-src 'self'`). | `internal/api.TestAdversarial_TeamAuthGateDenyByDefaultAndRateLimit` |
+| **T7** | Preview proxy enables clickjacking or wildcard CORS data theft | `/previews/*` requires Cadence auth, emits `X-Frame-Options: SAMEORIGIN` + `Content-Security-Policy: frame-ancestors 'self'`, never sets `ACAO: *`. | `internal/api.TestJiraAPILifecycleEndToEnd`, `internal/preview.TestPreviewManagerStartProxyAndCleanStop` |
+| **T8** | Agent self-approves its own work, submits empty branch, or links cross-project issues | `service.SubmitForReview` (`CheckHandoffBranch`), `service.SubmitQAVerdict` (role + non-implementer guard), `service.AddIssueDependency` (strict project scoping + cycle check). | `internal/mcp.TestMCPAuthLifecycleGuardsAndConfigReconcile`, `internal/service.TestJiraWorkflowCrossProjectDepsAndAgentDirecting` |

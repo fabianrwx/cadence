@@ -5,7 +5,9 @@ import type {
   AgentPreset,
   AuditEvent,
   DiffFile,
+  EngineeringMemory,
   Epic,
+  IntelligenceReport,
   Issue,
   IssueComment,
   IssueDependency,
@@ -160,6 +162,19 @@ export const api = {
       `/api/projects/${key}/mcp/token`,
       { method: 'POST' },
     ),
+
+  getInsights: (key: string) =>
+    request<{ report: IntelligenceReport; memories: EngineeringMemory[] }>(`/api/projects/${key}/insights`),
+  createMemory: (key: string, payload: Record<string, unknown>) =>
+    request<EngineeringMemory>(`/api/projects/${key}/memories`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateMemory: (key: string, memId: string, payload: Record<string, unknown>) =>
+    request<{ ok: boolean }>(`/api/projects/${key}/memories/${memId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
 }
 
 /**

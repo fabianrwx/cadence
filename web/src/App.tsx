@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  BarChart3,
   Bot,
   ChevronLeft,
   ChevronRight,
@@ -22,11 +23,12 @@ import { BacklogView } from './components/BacklogView'
 import { BoardView } from './components/BoardView'
 import { CommandPalette, CreateIssueModal, CreateProjectModal } from './components/CreateModals'
 import { EpicsDagView } from './components/EpicsDagView'
+import { InsightsView } from './components/InsightsView'
 import { IssueDetailModal } from './components/IssueDetailModal'
 import { AgentsView, DeliveryView, InboxView, SettingsView } from './components/SecondaryViews'
 import type { Issue, IssueStatus } from './types'
 
-type NavView = 'board' | 'backlog' | 'epics' | 'inbox' | 'delivery' | 'agents' | 'settings'
+type NavView = 'board' | 'backlog' | 'epics' | 'inbox' | 'delivery' | 'agents' | 'insights' | 'settings'
 
 export function App() {
   const qc = useQueryClient()
@@ -283,6 +285,13 @@ export function App() {
                   onClick={() => setView('agents')}
                 />
                 <NavItem
+                  icon={BarChart3}
+                  label="Insights"
+                  active={view === 'insights'}
+                  open={sidebarOpen}
+                  onClick={() => setView('insights')}
+                />
+                <NavItem
                   icon={Settings}
                   label="Project Settings"
                   active={view === 'settings'}
@@ -369,6 +378,8 @@ export function App() {
             />
           ) : view === 'agents' ? (
             <AgentsView projectKey={activeProject.key} agents={agents} />
+          ) : view === 'insights' ? (
+            <InsightsView projectKey={activeProject.key} />
           ) : (
             <SettingsView key={activeProject.id} project={activeProject} />
           )}

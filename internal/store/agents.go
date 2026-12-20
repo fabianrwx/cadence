@@ -325,6 +325,41 @@ func (s *Store) ListEffectiveMemories(ctx context.Context, projectID string, lim
 	return out, rows.Err()
 }
 
+// SupersedeMemoriesByCategory marks older effective lessons of the same category
+// in projectID as ineffective, pointing superseded_by_id to newMemoryID.
+func (s *Store) SupersedeMemoriesByCategory(ctx context.Context, projectID, category, newMemoryID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE memories SET effective = 0, superseded_by_id = ?
+		WHERE project_id = ? AND category = ? AND id != ? AND effective = 1`,
+		newMemoryID, projectID, category, newMemoryID,
+	)
+	return err
+}
+
+// SetMemoryEffective lets an operator archive or restore a memory lesson.
+func (s *Store) SetMemoryEffective(ctx context.Context, memoryID string, effective bool) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE memories SET effective = ? WHERE id = ?`, boolToInt(effective), memoryID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// PromoteMemoryToGlobal elevates a validated project lesson to global scope.
+func (s *Store) PromoteMemoryToGlobal(ctx context.Context, memoryID string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE memories SET scope = 'global' WHERE id = ?`, memoryID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) UpdateProjectAPITokenHash(ctx context.Context, projectID, hash string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE projects SET api_token_hash = ?, updated_at = ? WHERE id = ?`, hash, nowUTC(), projectID)
 	return err

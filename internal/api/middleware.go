@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fabianrwx/cadence/internal/broker"
 	"github.com/fabianrwx/cadence/internal/preview"
 	"github.com/fabianrwx/cadence/internal/reconciler"
 	"github.com/fabianrwx/cadence/internal/store"
@@ -36,6 +37,7 @@ type Config struct {
 	SessionTTL   time.Duration
 	Reconciler   *reconciler.Reconciler
 	Previews     *preview.Manager
+	Broker       *broker.Broker
 }
 
 func currentUser(ctx context.Context) (store.User, bool) {

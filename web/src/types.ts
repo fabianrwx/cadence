@@ -292,3 +292,46 @@ export interface PreviewAnnotation {
   resolved: boolean
   created_at: string
 }
+
+export interface BucketStats {
+  key: string
+  provider?: string
+  discipline?: string
+  shape_key?: string
+  total: number
+  done: number
+  first_pass_clean: number
+  clean_rate: number
+  trusted: boolean
+  total_cost_usd: number
+  avg_cost_usd: number
+  avg_review_rounds: number
+  avg_heal_attempts: number
+  friction_note?: string
+}
+
+export interface IntelligenceReport {
+  min_trusted_samples: number
+  total_outcomes: number
+  total_done: number
+  first_pass_clean: number
+  overall_clean_rate: number
+  total_cost_usd: number
+  cost_per_clean_story: number
+  by_provider_discipline: BucketStats[]
+  by_provider: BucketStats[]
+  by_shape: BucketStats[]
+}
+
+export interface EngineeringMemory {
+  id: string
+  project_id?: string
+  scope: 'project' | 'global'
+  source_kind: string
+  category: string
+  file_pattern: string
+  error_evidence: string
+  lesson: string
+  effective: boolean
+  created_at: string
+}

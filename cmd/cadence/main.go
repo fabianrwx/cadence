@@ -14,9 +14,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/fabianrwx/cadence/internal/api"
+	"github.com/fabianrwx/cadence/internal/broker"
 	"github.com/fabianrwx/cadence/internal/domain"
 	"github.com/fabianrwx/cadence/internal/events"
+	"github.com/fabianrwx/cadence/internal/hostallow"
 	"github.com/fabianrwx/cadence/internal/mcp"
 	"github.com/fabianrwx/cadence/internal/preview"
 	"github.com/fabianrwx/cadence/internal/reconciler"
@@ -51,8 +55,20 @@ func main() {
 		if err := runMCPProxy(os.Args[2:]); err != nil {
 			log.Fatal(err)
 		}
+	case "git-credential":
+		if err := runGitCredential(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
+	case "rotate-key":
+		if err := runRotateKey(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
+	case "self-test":
+		if err := runSelfTest(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "usage: cadence <serve|init-user|backup|mcp> [flags]\n")
+		fmt.Fprintf(os.Stderr, "usage: cadence <serve|init-user|backup|mcp|git-credential|rotate-key|self-test> [flags]\n")
 		os.Exit(2)
 	}
 }
@@ -108,6 +124,23 @@ func runServe(args []string) error {
 	prevMgr := preview.NewManager()
 	defer prevMgr.Shutdown()
 
+	credBroker := broker.New(
+		&storeCredResolver{st: st, encKey: encKey},
+		func(aCtx context.Context, r broker.AuditRecord) {
+			_ = st.RecordAuditEvent(aCtx, store.AuditEvent{
+				ID:        uuid.NewString(),
+				ProjectID: r.ProjectID,
+				ActorType: "agent",
+				ActorID:   r.ActorID,
+				Action:    "git_credential_serve",
+				Host:      r.Host,
+				Result:    r.Result,
+				Reason:    r.Reason,
+			})
+		},
+	)
+	credBroker.StartCleanup(ctx, 2*time.Minute)
+
 	spaFS, err := web.DistFS()
 	if err != nil {
 		return err
@@ -117,6 +150,7 @@ func runServe(args []string) error {
 		CookieSecure: *cookieSecure,
 		Reconciler:   rec,
 		Previews:     prevMgr,
+		Broker:       credBroker,
 	})
 	if err != nil {
 		return err
@@ -338,5 +372,54 @@ func seedSampleProject(ctx context.Context, svc *service.Service) error {
 	_, _ = svc.AddComment(ctx, proj.Key, i3.Key, u.ID, service.AddCommentInput{
 		Body: "@marcus-backend make sure X-Forwarded-For is ignored unless explicitly trusted, and include an adversarial test.",
 	})
+
+	// Seed sample outcome telemetry & engineering lessons ONLY when --seed demo flag is explicitly used.
+	_ = svc.Store().RecordStoryOutcome(ctx, store.StoryOutcome{
+		ID: uuid.NewString(), ProjectID: proj.ID, IssueID: i1.ID,
+		AgentProvider: "claude", AgentModel: "claude-sonnet-4-6", Discipline: "security",
+		StoryPoints: 5, ShapeKey: "security", TerminalStatus: "done",
+		FirstPassClean: true, ReviewRounds: 0, HealAttempts: 0, TokensTotal: 42800, CostUSD: 0.38,
+	})
+	_, _ = svc.Store().CreateMemory(ctx, store.Memory{
+		ID: uuid.NewString(), ProjectID: proj.ID, Scope: "project", SourceIssueID: i1.ID,
+		SourceKind: "qa_rejection", Category: "security", FilePattern: "internal/api/",
+		ErrorEvidence: "frame-ancestors 'none' blocked /previews/ iframe",
+		Lesson:        "Exempt /previews/* from DENY framing headers with X-Frame-Options: SAMEORIGIN and frame-ancestors 'self'.",
+		Effective:     true,
+	})
+	_, _ = svc.Store().CreateMemory(ctx, store.Memory{
+		ID: uuid.NewString(), ProjectID: proj.ID, Scope: "global",
+		SourceKind: "merge_heal", Category: "git", FilePattern: "internal/vcs/",
+		ErrorEvidence: "detached HEAD returned main",
+		Lesson:        "Run merges inside detached .worktrees/_integration and advance target refs atomically via git update-ref.",
+		Effective:     true,
+	})
 	return nil
+}
+
+type storeCredResolver struct {
+	st     *store.Store
+	encKey []byte
+}
+
+func (r *storeCredResolver) Resolve(ctx context.Context, projectID, host string) (broker.Credential, error) {
+	p, err := r.st.GetProjectByKeyOrID(ctx, projectID)
+	if err != nil {
+		return broker.Credential{}, err
+	}
+	if !hostallow.Contains(p.AllowedHosts, host) {
+		return broker.Credential{}, fmt.Errorf("host %q not in project allowed_hosts", host)
+	}
+	if p.GitCredentialEncrypted == "" {
+		return broker.Credential{}, fmt.Errorf("no stored git credential")
+	}
+	pt, err := secret.Decrypt(p.GitCredentialEncrypted, r.encKey)
+	if err != nil {
+		return broker.Credential{}, err
+	}
+	user := p.GitUsername
+	if user == "" {
+		user = "x-access-token"
+	}
+	return broker.Credential{Username: user, Password: pt}, nil
 }

@@ -13,6 +13,8 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/fabianrwx/cadence/internal/broker"
+	"github.com/fabianrwx/cadence/internal/intelligence"
 	"github.com/fabianrwx/cadence/internal/mcp"
 	"github.com/fabianrwx/cadence/internal/preview"
 	"github.com/fabianrwx/cadence/internal/reconciler"
@@ -33,6 +35,7 @@ type Server struct {
 	mcpSrv     *mcp.Server
 	reconciler *reconciler.Reconciler
 	previews   *preview.Manager
+	broker     *broker.Broker
 	cfg        Config
 	localUser  store.User
 	spaFS      fs.FS
@@ -65,6 +68,7 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 		mcpSrv:     mcp.NewServer(svc),
 		reconciler: rec,
 		previews:   prev,
+		broker:     cfg.Broker,
 		cfg:        cfg,
 		spaFS:      spaFS,
 		loginLimit: newLoginLimiter(10, time.Minute),
@@ -86,6 +90,9 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	// Token-authenticated MCP Streamable HTTP endpoint (never uses session cookies or per-req tx).
 	mux.Handle("/mcp", s.mcpSrv)
+	if s.broker != nil {
+		mux.Handle("/internal/git-credential", s.broker)
+	}
 
 	// Protected API routes (deny-by-default in team mode via wrapAPI)
 	apiMux := http.NewServeMux()
@@ -132,6 +139,10 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	apiMux.HandleFunc("POST /api/projects/{key}/merge-queue/kick", s.handleKickMergeQueue)
 	apiMux.HandleFunc("POST /api/projects/{key}/epics/{epicId}/finalize", s.handleFinalizeEpic)
 	apiMux.HandleFunc("GET /api/projects/{key}/outcomes", s.handleListOutcomes)
+	apiMux.HandleFunc("GET /api/projects/{key}/insights", s.handleGetInsights)
+	apiMux.HandleFunc("GET /api/projects/{key}/memories", s.handleListMemories)
+	apiMux.HandleFunc("POST /api/projects/{key}/memories", s.handleCreateMemory)
+	apiMux.HandleFunc("PATCH /api/projects/{key}/memories/{memId}", s.handleUpdateMemory)
 	apiMux.HandleFunc("POST /api/projects/{key}/mcp/token", s.handleRotateMCPToken)
 
 	apiMux.HandleFunc("GET /api/projects/{key}/agents", s.handleListAgents)
@@ -907,6 +918,91 @@ func (s *Server) handleListOutcomes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleGetInsights(w http.ResponseWriter, r *http.Request) {
+	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	outcomes, err := s.svc.Store().ListStoryOutcomes(r.Context(), proj.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	memories, err := s.svc.Store().ListEffectiveMemories(r.Context(), proj.ID, 50)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"report":   intelligence.BuildReport(outcomes),
+		"memories": memories,
+	})
+}
+
+func (s *Server) handleListMemories(w http.ResponseWriter, r *http.Request) {
+	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	memories, err := s.svc.Store().ListEffectiveMemories(r.Context(), proj.ID, 50)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, memories)
+}
+
+func (s *Server) handleCreateMemory(w http.ResponseWriter, r *http.Request) {
+	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	var req struct {
+		Category      string `json:"category"`
+		FilePattern   string `json:"file_pattern"`
+		ErrorEvidence string `json:"error_evidence"`
+		Lesson        string `json:"lesson"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	mem, err := intelligence.RecordFailureLesson(r.Context(), s.svc.Store(), proj.ID, "", "manual", req.Category, req.FilePattern, req.ErrorEvidence, req.Lesson)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, mem)
+}
+
+func (s *Server) handleUpdateMemory(w http.ResponseWriter, r *http.Request) {
+	memID := r.PathValue("memId")
+	var req struct {
+		Effective     *bool `json:"effective"`
+		PromoteGlobal bool  `json:"promote_global"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.PromoteGlobal {
+		if err := s.svc.Store().PromoteMemoryToGlobal(r.Context(), memID); err != nil {
+			writeServiceError(w, err)
+			return
+		}
+	}
+	if req.Effective != nil {
+		if err := s.svc.Store().SetMemoryEffective(r.Context(), memID, *req.Effective); err != nil {
+			writeServiceError(w, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleListRunEvents(w http.ResponseWriter, r *http.Request) {
