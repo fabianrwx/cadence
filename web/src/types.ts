@@ -1,0 +1,257 @@
+export type IssueStatus =
+  | 'backlog'
+  | 'todo'
+  | 'in_progress'
+  | 'in_review'
+  | 'approved'
+  | 'merging'
+  | 'done'
+  | 'escalated'
+  | 'canceled'
+
+export type MergeState = 'none' | 'queued' | 'merging' | 'merged' | 'failed'
+export type IssueType = 'story' | 'task' | 'bug' | 'spike' | 'subtask'
+export type Priority = 'highest' | 'high' | 'medium' | 'low' | 'lowest'
+export type Discipline =
+  | 'general'
+  | 'backend'
+  | 'frontend'
+  | 'fullstack'
+  | 'devops'
+  | 'data'
+  | 'qa'
+  | 'security'
+  | 'docs'
+export type AgentRole = 'lead' | 'developer' | 'reviewer'
+export type AutonomyMode = 'manual' | 'risk_gated' | 'full_auto'
+
+export interface User {
+  id: string
+  username: string
+  display_name: string
+  email: string
+  avatar_initials: string
+  role: string
+}
+
+export interface Project {
+  id: string
+  key: string
+  slug: string
+  name: string
+  description: string
+  root_dir: string
+  default_branch: string
+  stack: string[]
+  repo_url: string
+  git_username: string
+  has_git_credential: boolean
+  allowed_hosts: string[]
+  autonomy_mode: AutonomyMode
+  max_concurrent_runs: number
+  max_rework_rounds: number
+  max_heal_attempts: number
+  protected_globs: string[]
+  test_command: string
+  preview_command: string
+  budget_limit_usd: number
+  default_issue_budget_usd: number
+  created_at: string
+  updated_at: string
+}
+
+export interface Epic {
+  id: string
+  project_id: string
+  number: number
+  key: string
+  title: string
+  description: string
+  color: string
+  status: string
+  integration_branch: string
+  pr_number: number
+  pr_url: string
+  pr_state: string
+  finalized_at: string
+  finalize_error: string
+  total_issues: number
+  done_issues: number
+  created_at: string
+  updated_at: string
+}
+
+export interface Agent {
+  id: string
+  project_id: string
+  name: string
+  handle: string
+  provider: string
+  model: string
+  cli_command: string
+  role: AgentRole
+  discipline: Discipline
+  effort_tier: string
+  avatar_color: string
+  system_prompt: string
+  status: 'idle' | 'working' | 'blocked' | 'paused'
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface AgentPreset {
+  slug: string
+  name: string
+  handle: string
+  provider: string
+  model: string
+  cli_command: string
+  role: AgentRole
+  discipline: Discipline
+  effort_tier: string
+  avatar_color: string
+  description: string
+  system_prompt: string
+}
+
+export interface AcceptanceCriterion {
+  id: string
+  text: string
+  done: boolean
+}
+
+export interface Issue {
+  id: string
+  project_id: string
+  project_key: string
+  key: string
+  epic_id?: string
+  parent_issue_id?: string
+  number: number
+  issue_type: IssueType
+  title: string
+  description: string
+  acceptance_criteria: AcceptanceCriterion[]
+  rank: number
+  discipline: Discipline
+  story_points: number
+  priority: Priority
+  labels: string[]
+  status: IssueStatus
+  merge_state: MergeState
+  merged_sha: string
+  ready: boolean
+  assigned_agent_id?: string
+  recommended_agent_id?: string
+  assigned_by: string
+  branch_name: string
+  worktree_path: string
+  shape_key: string
+  review_rounds: number
+  heal_attempts: number
+  needs_human: boolean
+  human_reason: string
+  budget_usd: number
+  cost_usd: number
+  tokens_in: number
+  tokens_out: number
+  created_at: string
+  updated_at: string
+  completed_at?: string
+}
+
+export interface IssueDependency {
+  issue_id: string
+  depends_on_issue_id: string
+  project_id: string
+  link_type: 'blocks' | 'relates_to'
+  created_at: string
+}
+
+export interface IssueComment {
+  id: string
+  project_id: string
+  issue_id: string
+  author_name: string
+  author_kind: 'user' | 'agent' | 'system'
+  author_color?: string
+  kind: 'comment' | 'directive' | 'handoff' | 'qa_verdict' | 'system' | 'escalation'
+  body: string
+  mentions: string[]
+  file_path?: string
+  line_number?: number
+  created_at: string
+}
+
+export interface IssueHistory {
+  id: string
+  actor_name: string
+  field: string
+  old_value: string
+  new_value: string
+  created_at: string
+}
+
+export interface AgentRun {
+  id: string
+  issue_id: string
+  agent_id?: string
+  agent_name?: string
+  kind: string
+  status: string
+  provider: string
+  model: string
+  cli_session_id?: string
+  worktree_path?: string
+  prompt_summary: string
+  exit_code: number
+  error_summary?: string
+  tokens_in: number
+  tokens_out: number
+  cost_usd: number
+  started_at: string
+  heartbeat_at: string
+  finished_at?: string
+}
+
+export interface IssueDetailBundle {
+  issue: Issue
+  comments: IssueComment[]
+  history: IssueHistory[]
+  runs: AgentRun[]
+  blocked_by: IssueDependency[]
+  blocks: IssueDependency[]
+}
+
+export interface DAGNode {
+  issue: Issue
+  column: number
+  row: number
+  downstream_count: number
+}
+
+export interface ProjectDAG {
+  nodes: DAGNode[]
+  edges: IssueDependency[]
+}
+
+export interface WorktreeInfo {
+  path: string
+  branch: string
+  head_sha: string
+  dirty: boolean
+  prunable: boolean
+}
+
+export interface AuditEvent {
+  id: string
+  project_id?: string
+  actor_type: string
+  actor_id: string
+  action: string
+  host: string
+  result: string
+  reason: string
+  created_at: string
+}

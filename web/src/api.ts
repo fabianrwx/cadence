@@ -1,0 +1,160 @@
+import { useEffect, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
+import type {
+  Agent,
+  AgentPreset,
+  AuditEvent,
+  Epic,
+  Issue,
+  IssueComment,
+  IssueDependency,
+  IssueDetailBundle,
+  Project,
+  ProjectDAG,
+  User,
+  WorktreeInfo,
+} from './types'
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+    ...init,
+  })
+  if (!res.ok) {
+    let msg = `${res.status} ${res.statusText}`
+    try {
+      const data = await res.json()
+      if (data?.error) msg = data.error
+    } catch {
+      // ignore non-json error body
+    }
+    throw new Error(msg)
+  }
+  return res.json() as Promise<T>
+}
+
+export const api = {
+  getMe: () => request<{ auth_mode: string; user: User }>('/api/auth/me'),
+  login: (username: string, password: string) =>
+    request<{ user: User }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  listProjects: () => request<Project[]>('/api/projects'),
+  createProject: (payload: Record<string, unknown>) =>
+    request<Project>('/api/projects', { method: 'POST', body: JSON.stringify(payload) }),
+  updateProject: (key: string, payload: Record<string, unknown>) =>
+    request<Project>(`/api/projects/${key}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteProject: (key: string) =>
+    request<{ deleted: boolean }>(`/api/projects/${key}`, { method: 'DELETE' }),
+
+  listEpics: (key: string) => request<Epic[]>(`/api/projects/${key}/epics`),
+  createEpic: (key: string, payload: Record<string, unknown>) =>
+    request<Epic>(`/api/projects/${key}/epics`, { method: 'POST', body: JSON.stringify(payload) }),
+  deleteEpic: (key: string, epicId: string) =>
+    request<{ deleted: boolean }>(`/api/projects/${key}/epics/${epicId}`, { method: 'DELETE' }),
+
+  getDAG: (key: string, epicId?: string) =>
+    request<ProjectDAG>(`/api/projects/${key}/dag${epicId ? `?epic_id=${encodeURIComponent(epicId)}` : ''}`),
+
+  listIssues: (key: string) =>
+    request<{ issues: Issue[]; dependencies: IssueDependency[] }>(`/api/projects/${key}/issues`),
+  createIssue: (key: string, payload: Record<string, unknown>) =>
+    request<Issue>(`/api/projects/${key}/issues`, { method: 'POST', body: JSON.stringify(payload) }),
+  getIssueDetail: (key: string, issueKey: string) =>
+    request<IssueDetailBundle>(`/api/projects/${key}/issues/${issueKey}`),
+  updateIssue: (key: string, issueKey: string, payload: Record<string, unknown>) =>
+    request<Issue>(`/api/projects/${key}/issues/${issueKey}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteIssue: (key: string, issueKey: string) =>
+    request<{ deleted: boolean }>(`/api/projects/${key}/issues/${issueKey}`, { method: 'DELETE' }),
+
+  addDependency: (key: string, issueKey: string, dependsOnId: string, linkType = 'blocks') =>
+    request<IssueDependency>(`/api/projects/${key}/issues/${issueKey}/dependencies`, {
+      method: 'POST',
+      body: JSON.stringify({ depends_on_issue_id: dependsOnId, link_type: linkType }),
+    }),
+  removeDependency: (key: string, issueKey: string, dependsOnId: string) =>
+    request<{ deleted: boolean }>(`/api/projects/${key}/issues/${issueKey}/dependencies/${dependsOnId}`, {
+      method: 'DELETE',
+    }),
+
+  addComment: (key: string, issueKey: string, body: string, filePath = '', lineNumber = 0) =>
+    request<{ comment: IssueComment; directed_agents: Agent[]; queued_runs: unknown[] }>(
+      `/api/projects/${key}/issues/${issueKey}/comments`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ body, file_path: filePath, line_number: lineNumber }),
+      },
+    ),
+
+  getIssueDiff: (key: string, issueKey: string) =>
+    request<{ diff: string; available: boolean; reason?: string }>(
+      `/api/projects/${key}/issues/${issueKey}/diff`,
+    ),
+
+  listAgents: (key: string) => request<Agent[]>(`/api/projects/${key}/agents`),
+  listAgentPresets: () => request<AgentPreset[]>('/api/presets/agents'),
+  createAgent: (key: string, payload: Record<string, unknown>) =>
+    request<Agent>(`/api/projects/${key}/agents`, { method: 'POST', body: JSON.stringify(payload) }),
+  updateAgent: (key: string, agentId: string, payload: Record<string, unknown>) =>
+    request<Agent>(`/api/projects/${key}/agents/${agentId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteAgent: (key: string, agentId: string) =>
+    request<{ deleted: boolean }>(`/api/projects/${key}/agents/${agentId}`, { method: 'DELETE' }),
+
+  listWorktrees: (key: string) => request<WorktreeInfo[]>(`/api/projects/${key}/worktrees`),
+  listAudit: (key: string) => request<AuditEvent[]>(`/api/projects/${key}/audit`),
+}
+
+/**
+ * Connects to Cadence's single per-project SSE stream and invalidates relevant
+ * TanStack Query keys immediately whenever state changes (zero polling loops).
+ */
+export function useProjectEvents(projectKey: string | undefined) {
+  const qc = useQueryClient()
+  const [connected, setConnected] = useState(false)
+
+  useEffect(() => {
+    if (!projectKey) return
+    const es = new EventSource(`/api/projects/${projectKey}/events`, { withCredentials: true })
+
+    const refreshIssues = () => {
+      void qc.invalidateQueries({ queryKey: ['issues', projectKey] })
+      void qc.invalidateQueries({ queryKey: ['dag', projectKey] })
+      void qc.invalidateQueries({ queryKey: ['epics', projectKey] })
+      void qc.invalidateQueries({ queryKey: ['issue-detail', projectKey] })
+    }
+
+    es.addEventListener('connected', () => setConnected(true))
+    es.addEventListener('issue.created', refreshIssues)
+    es.addEventListener('issue.updated', refreshIssues)
+    es.addEventListener('dependency.added', refreshIssues)
+    es.addEventListener('comment.created', refreshIssues)
+    es.addEventListener('run.queued', refreshIssues)
+    es.addEventListener('epic.created', () => {
+      void qc.invalidateQueries({ queryKey: ['epics', projectKey] })
+    })
+    es.addEventListener('agent.created', () => {
+      void qc.invalidateQueries({ queryKey: ['agents', projectKey] })
+    })
+    es.addEventListener('project.updated', () => {
+      void qc.invalidateQueries({ queryKey: ['projects'] })
+    })
+    es.onerror = () => setConnected(false)
+
+    return () => {
+      setConnected(false)
+      es.close()
+    }
+  }, [projectKey, qc])
+
+  return connected
+}

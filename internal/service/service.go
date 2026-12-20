@@ -1,0 +1,934 @@
+// Package service is Cadence's single shared domain service layer.
+// HTTP handlers, MCP tools, CLI commands, and background reconcilers are thin
+// adapters over Service so business logic, validation, history tracking, and
+// SSE event publication never drift across transports.
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/fabianrwx/cadence/internal/auth"
+	"github.com/fabianrwx/cadence/internal/dag"
+	"github.com/fabianrwx/cadence/internal/domain"
+	"github.com/fabianrwx/cadence/internal/events"
+	"github.com/fabianrwx/cadence/internal/hostallow"
+	"github.com/fabianrwx/cadence/internal/secret"
+	"github.com/fabianrwx/cadence/internal/store"
+	"github.com/fabianrwx/cadence/presets"
+)
+
+var (
+	ErrValidation    = errors.New("validation error")
+	ErrForbidden     = errors.New("forbidden")
+	ErrUnauthorized  = errors.New("unauthorized")
+	ErrCrossProject  = errors.New("cross-project reference rejected")
+)
+
+// Service orchestrates all core domain operations.
+type Service struct {
+	store  *store.Store
+	bus    *events.Bus
+	encKey []byte
+}
+
+// New creates a shared Service instance.
+func New(st *store.Store, bus *events.Bus, encKey []byte) *Service {
+	if bus == nil {
+		bus = events.NewBus()
+	}
+	return &Service{store: st, bus: bus, encKey: encKey}
+}
+
+func (s *Service) Store() *store.Store { return s.store }
+func (s *Service) Bus() *events.Bus    { return s.bus }
+
+// --- Auth & Users ---
+
+// EnsureLocalUser guarantees a default local admin user exists in local-first mode.
+func (s *Service) EnsureLocalUser(ctx context.Context) (store.User, error) {
+	u, err := s.store.GetUserByUsername(ctx, "local")
+	if err == nil {
+		return u, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return store.User{}, err
+	}
+	return s.store.CreateUser(ctx, store.User{
+		ID:             uuid.NewString(),
+		Username:       "local",
+		DisplayName:    "Engineering Lead",
+		Email:          "local@cadence.dev",
+		AvatarInitials: "EL",
+		Role:           "admin",
+	})
+}
+
+func (s *Service) RegisterUser(ctx context.Context, username, displayName, email, password, role string) (store.User, error) {
+	username = strings.ToLower(strings.TrimSpace(username))
+	displayName = strings.TrimSpace(displayName)
+	if len(username) < 2 {
+		return store.User{}, fmt.Errorf("%w: username must be at least 2 characters", ErrValidation)
+	}
+	if len(password) < 8 {
+		return store.User{}, fmt.Errorf("%w: password must be at least 8 characters", ErrValidation)
+	}
+	if displayName == "" {
+		displayName = username
+	}
+	if role == "" {
+		role = "admin"
+	}
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		return store.User{}, err
+	}
+	return s.store.CreateUser(ctx, store.User{
+		ID:             uuid.NewString(),
+		Username:       username,
+		DisplayName:    displayName,
+		Email:          strings.TrimSpace(email),
+		AvatarInitials: initialsOf(displayName),
+		PasswordHash:   hash,
+		Role:           role,
+	})
+}
+
+func (s *Service) Login(ctx context.Context, username, password string, ttl time.Duration) (store.User, string, error) {
+	u, err := s.store.GetUserByUsername(ctx, strings.ToLower(strings.TrimSpace(username)))
+	if err != nil {
+		return store.User{}, "", ErrUnauthorized
+	}
+	if u.PasswordHash == "" {
+		return store.User{}, "", ErrUnauthorized
+	}
+	ok, err := auth.VerifyPassword(u.PasswordHash, password)
+	if err != nil || !ok {
+		return store.User{}, "", ErrUnauthorized
+	}
+	raw, hashed, err := auth.NewOpaqueToken()
+	if err != nil {
+		return store.User{}, "", err
+	}
+	if ttl <= 0 {
+		ttl = 7 * 24 * time.Hour
+	}
+	if err := s.store.CreateSession(ctx, store.Session{
+		TokenHash: hashed,
+		UserID:    u.ID,
+		ExpiresAt: time.Now().UTC().Add(ttl).Format(time.RFC3339Nano),
+	}); err != nil {
+		return store.User{}, "", err
+	}
+	return u, raw, nil
+}
+
+func (s *Service) ValidateSession(ctx context.Context, rawToken string) (store.User, error) {
+	if strings.TrimSpace(rawToken) == "" {
+		return store.User{}, ErrUnauthorized
+	}
+	u, err := s.store.GetValidSessionUser(ctx, auth.HashToken(rawToken))
+	if err != nil {
+		return store.User{}, ErrUnauthorized
+	}
+	return u, nil
+}
+
+func (s *Service) Logout(ctx context.Context, rawToken string) error {
+	if rawToken == "" {
+		return nil
+	}
+	return s.store.DeleteSession(ctx, auth.HashToken(rawToken))
+}
+
+// --- Projects ---
+
+type CreateProjectInput struct {
+	Key                   string              `json:"key"`
+	Name                  string              `json:"name"`
+	Description           string              `json:"description"`
+	RootDir               string              `json:"root_dir"`
+	DefaultBranch         string              `json:"default_branch"`
+	RepoURL               string              `json:"repo_url"`
+	GitUsername           string              `json:"git_username"`
+	GitToken              string              `json:"git_token"`
+	AllowedHosts          []string            `json:"allowed_hosts"`
+	Stack                 []string            `json:"stack"`
+	AutonomyMode          domain.AutonomyMode `json:"autonomy_mode"`
+	BudgetLimitUSD        float64             `json:"budget_limit_usd"`
+	DefaultIssueBudgetUSD float64             `json:"default_issue_budget_usd"`
+	SeedStarterAgents     bool                `json:"seed_starter_agents"`
+}
+
+func (s *Service) CreateProject(ctx context.Context, in CreateProjectInput) (store.Project, error) {
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		return store.Project{}, fmt.Errorf("%w: project name is required", ErrValidation)
+	}
+	key, err := domain.NormalizeProjectKey(in.Key)
+	if err != nil {
+		return store.Project{}, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+	if in.AutonomyMode != "" && !domain.ValidAutonomyMode(in.AutonomyMode) {
+		return store.Project{}, fmt.Errorf("%w: invalid autonomy mode %q", ErrValidation, in.AutonomyMode)
+	}
+
+	hosts, rejected := hostallow.NormalizeList(in.AllowedHosts)
+	if len(rejected) > 0 {
+		return store.Project{}, fmt.Errorf("%w: rejected allowed_hosts: %s", ErrValidation, strings.Join(rejected, "; "))
+	}
+	if len(hosts) == 0 && in.RepoURL != "" {
+		if h := hostallow.HostFromRepoURL(in.RepoURL); h != "" {
+			if norm, err := hostallow.Normalize(h); err == nil {
+				hosts = []string{norm}
+			}
+		}
+	}
+
+	var encCred string
+	if strings.TrimSpace(in.GitToken) != "" {
+		if len(s.encKey) != 32 {
+			return store.Project{}, fmt.Errorf("%w: credential encryption key not configured", ErrValidation)
+		}
+		encCred, err = secret.Encrypt(strings.TrimSpace(in.GitToken), s.encKey)
+		if err != nil {
+			return store.Project{}, fmt.Errorf("encrypt git credential: %w", err)
+		}
+	}
+
+	_, apiTokenHash, err := auth.NewOpaqueToken()
+	if err != nil {
+		return store.Project{}, err
+	}
+
+	proj, err := s.store.CreateProject(ctx, store.Project{
+		ID:                     uuid.NewString(),
+		Key:                    key,
+		Slug:                   strings.ToLower(key),
+		Name:                   name,
+		Description:            strings.TrimSpace(in.Description),
+		RootDir:                strings.TrimSpace(in.RootDir),
+		DefaultBranch:          strings.TrimSpace(in.DefaultBranch),
+		Stack:                  in.Stack,
+		APITokenHash:           apiTokenHash,
+		RepoURL:                strings.TrimSpace(in.RepoURL),
+		GitUsername:            strings.TrimSpace(in.GitUsername),
+		GitCredentialEncrypted: encCred,
+		AllowedHosts:           hosts,
+		AutonomyMode:           in.AutonomyMode,
+		BudgetLimitUSD:         in.BudgetLimitUSD,
+		DefaultIssueBudgetUSD:  in.DefaultIssueBudgetUSD,
+	})
+	if err != nil {
+		return store.Project{}, err
+	}
+
+	if in.SeedStarterAgents {
+		if defs, err := presets.DefaultAgents(); err == nil {
+			for _, d := range defs {
+				_, _ = s.store.CreateAgent(ctx, store.Agent{
+					ID:           uuid.NewString(),
+					ProjectID:    proj.ID,
+					Name:         d.Name,
+					Handle:       d.Handle,
+					Provider:     d.Provider,
+					Model:        d.Model,
+					CLICommand:   d.CLICommand,
+					Role:         domain.AgentRole(d.Role),
+					Discipline:   domain.Discipline(d.Discipline),
+					EffortTier:   d.EffortTier,
+					AvatarColor:  d.AvatarColor,
+					SystemPrompt: d.SystemPrompt,
+					Status:       "idle",
+					Enabled:      true,
+				})
+			}
+		}
+	}
+
+	s.bus.Publish(events.Event{Type: "project.created", ProjectID: proj.ID, EntityID: proj.ID, Payload: proj})
+	return proj, nil
+}
+
+type UpdateProjectInput struct {
+	Name                  *string              `json:"name"`
+	Description           *string              `json:"description"`
+	RootDir               *string              `json:"root_dir"`
+	DefaultBranch         *string              `json:"default_branch"`
+	RepoURL               *string              `json:"repo_url"`
+	GitUsername           *string              `json:"git_username"`
+	GitToken              *string              `json:"git_token"`
+	AllowedHosts          *[]string            `json:"allowed_hosts"`
+	AutonomyMode          *domain.AutonomyMode `json:"autonomy_mode"`
+	MaxConcurrentRuns     *int                 `json:"max_concurrent_runs"`
+	MaxReworkRounds       *int                 `json:"max_rework_rounds"`
+	MaxHealAttempts       *int                 `json:"max_heal_attempts"`
+	ProtectedGlobs        *[]string            `json:"protected_globs"`
+	TestCommand           *string              `json:"test_command"`
+	PreviewCommand        *string              `json:"preview_command"`
+	BudgetLimitUSD        *float64             `json:"budget_limit_usd"`
+	DefaultIssueBudgetUSD *float64             `json:"default_issue_budget_usd"`
+}
+
+func (s *Service) UpdateProject(ctx context.Context, keyOrID string, in UpdateProjectInput) (store.Project, error) {
+	p, err := s.store.GetProjectByKeyOrID(ctx, keyOrID)
+	if err != nil {
+		return store.Project{}, err
+	}
+	if in.Name != nil && strings.TrimSpace(*in.Name) != "" {
+		p.Name = strings.TrimSpace(*in.Name)
+	}
+	if in.Description != nil {
+		p.Description = strings.TrimSpace(*in.Description)
+	}
+	if in.RootDir != nil {
+		p.RootDir = strings.TrimSpace(*in.RootDir)
+	}
+	if in.DefaultBranch != nil && strings.TrimSpace(*in.DefaultBranch) != "" {
+		p.DefaultBranch = strings.TrimSpace(*in.DefaultBranch)
+	}
+	if in.RepoURL != nil {
+		p.RepoURL = strings.TrimSpace(*in.RepoURL)
+	}
+	if in.GitUsername != nil {
+		p.GitUsername = strings.TrimSpace(*in.GitUsername)
+	}
+	if in.AllowedHosts != nil {
+		hosts, rejected := hostallow.NormalizeList(*in.AllowedHosts)
+		if len(rejected) > 0 {
+			return store.Project{}, fmt.Errorf("%w: rejected allowed_hosts: %s", ErrValidation, strings.Join(rejected, "; "))
+		}
+		p.AllowedHosts = hosts
+	}
+	if in.GitToken != nil && strings.TrimSpace(*in.GitToken) != "" {
+		if len(s.encKey) != 32 {
+			return store.Project{}, fmt.Errorf("%w: credential encryption key not configured", ErrValidation)
+		}
+		enc, err := secret.Encrypt(strings.TrimSpace(*in.GitToken), s.encKey)
+		if err != nil {
+			return store.Project{}, err
+		}
+		p.GitCredentialEncrypted = enc
+	}
+	if in.AutonomyMode != nil {
+		if !domain.ValidAutonomyMode(*in.AutonomyMode) {
+			return store.Project{}, fmt.Errorf("%w: invalid autonomy mode", ErrValidation)
+		}
+		p.AutonomyMode = *in.AutonomyMode
+	}
+	if in.MaxConcurrentRuns != nil && *in.MaxConcurrentRuns > 0 {
+		p.MaxConcurrentRuns = *in.MaxConcurrentRuns
+	}
+	if in.MaxReworkRounds != nil && *in.MaxReworkRounds > 0 {
+		p.MaxReworkRounds = *in.MaxReworkRounds
+	}
+	if in.MaxHealAttempts != nil && *in.MaxHealAttempts > 0 {
+		p.MaxHealAttempts = *in.MaxHealAttempts
+	}
+	if in.ProtectedGlobs != nil {
+		p.ProtectedGlobs = *in.ProtectedGlobs
+	}
+	if in.TestCommand != nil {
+		p.TestCommand = strings.TrimSpace(*in.TestCommand)
+	}
+	if in.PreviewCommand != nil {
+		p.PreviewCommand = strings.TrimSpace(*in.PreviewCommand)
+	}
+	if in.BudgetLimitUSD != nil && *in.BudgetLimitUSD > 0 {
+		p.BudgetLimitUSD = *in.BudgetLimitUSD
+	}
+	if in.DefaultIssueBudgetUSD != nil && *in.DefaultIssueBudgetUSD > 0 {
+		p.DefaultIssueBudgetUSD = *in.DefaultIssueBudgetUSD
+	}
+
+	updated, err := s.store.UpdateProject(ctx, p)
+	if err != nil {
+		return store.Project{}, err
+	}
+	s.bus.Publish(events.Event{Type: "project.updated", ProjectID: updated.ID, EntityID: updated.ID, Payload: updated})
+	return updated, nil
+}
+
+// --- Epics & DAG ---
+
+type CreateEpicInput struct {
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	Color       string `json:"color"`
+}
+
+func (s *Service) CreateEpic(ctx context.Context, projKeyOrID, actorUserID string, in CreateEpicInput) (store.Epic, error) {
+	proj, err := s.store.GetProjectByKeyOrID(ctx, projKeyOrID)
+	if err != nil {
+		return store.Epic{}, err
+	}
+	if strings.TrimSpace(in.Title) == "" {
+		return store.Epic{}, fmt.Errorf("%w: epic title is required", ErrValidation)
+	}
+	ep, err := s.store.CreateEpic(ctx, proj.Key, store.Epic{
+		ID:              uuid.NewString(),
+		ProjectID:       proj.ID,
+		Title:           strings.TrimSpace(in.Title),
+		Description:     strings.TrimSpace(in.Description),
+		Color:           strings.TrimSpace(in.Color),
+		CreatedByUserID: actorUserID,
+	})
+	if err != nil {
+		return store.Epic{}, err
+	}
+	s.bus.Publish(events.Event{Type: "epic.created", ProjectID: proj.ID, EntityID: ep.ID, Payload: ep})
+	return ep, nil
+}
+
+type DAGNode struct {
+	Issue           store.Issue `json:"issue"`
+	Column          int         `json:"column"`
+	Row             int         `json:"row"`
+	DownstreamCount int         `json:"downstream_count"`
+}
+
+type ProjectDAG struct {
+	Nodes []DAGNode               `json:"nodes"`
+	Edges []store.IssueDependency `json:"edges"`
+}
+
+// BuildProjectDAG computes topological layout and bottleneck counts for a project (or single epic).
+func (s *Service) BuildProjectDAG(ctx context.Context, projectID, epicID string) (ProjectDAG, error) {
+	issues, err := s.store.ListIssues(ctx, projectID)
+	if err != nil {
+		return ProjectDAG{}, err
+	}
+	deps, err := s.store.ListProjectDependencies(ctx, projectID)
+	if err != nil {
+		return ProjectDAG{}, err
+	}
+
+	filtered := make([]store.Issue, 0, len(issues))
+	nodeIDs := make([]uuid.UUID, 0, len(issues))
+	included := make(map[string]bool)
+	for _, iss := range issues {
+		if epicID != "" && iss.EpicID != epicID {
+			continue
+		}
+		if uid, err := uuid.Parse(iss.ID); err == nil {
+			filtered = append(filtered, iss)
+			nodeIDs = append(nodeIDs, uid)
+			included[iss.ID] = true
+		}
+	}
+
+	edges := make([]dag.Edge, 0, len(deps))
+	filteredDeps := make([]store.IssueDependency, 0, len(deps))
+	for _, d := range deps {
+		if d.LinkType != "blocks" || !included[d.IssueID] || !included[d.DependsOnIssueID] {
+			continue
+		}
+		uDep, err1 := uuid.Parse(d.IssueID)
+		uPre, err2 := uuid.Parse(d.DependsOnIssueID)
+		if err1 == nil && err2 == nil {
+			edges = append(edges, dag.Edge{PrereqID: uPre, DependentID: uDep})
+			filteredDeps = append(filteredDeps, d)
+		}
+	}
+
+	positions := dag.Layout(nodeIDs, edges)
+	downstream := dag.DownstreamCounts(nodeIDs, edges)
+
+	nodes := make([]DAGNode, 0, len(filtered))
+	for _, iss := range filtered {
+		uid, _ := uuid.Parse(iss.ID)
+		p := positions[uid]
+		nodes = append(nodes, DAGNode{
+			Issue:           iss,
+			Column:          p.Column,
+			Row:             p.Row,
+			DownstreamCount: downstream[uid],
+		})
+	}
+	return ProjectDAG{Nodes: nodes, Edges: filteredDeps}, nil
+}
+
+// --- Issues ---
+
+type CreateIssueInput struct {
+	EpicID             string                      `json:"epic_id"`
+	ParentIssueID      string                      `json:"parent_issue_id"`
+	IssueType          domain.IssueType            `json:"issue_type"`
+	Title              string                      `json:"title"`
+	Description        string                      `json:"description"`
+	AcceptanceCriteria []store.AcceptanceCriterion `json:"acceptance_criteria"`
+	Discipline         domain.Discipline           `json:"discipline"`
+	StoryPoints        int                         `json:"story_points"`
+	Priority           domain.Priority             `json:"priority"`
+	Labels             []string                    `json:"labels"`
+	Status             domain.IssueStatus          `json:"status"`
+	Ready              bool                        `json:"ready"`
+	AssignedAgentID    string                      `json:"assigned_agent_id"`
+	BudgetUSD          float64                     `json:"budget_usd"`
+}
+
+func (s *Service) CreateIssue(ctx context.Context, projKeyOrID, actorUserID string, in CreateIssueInput) (store.Issue, error) {
+	proj, err := s.store.GetProjectByKeyOrID(ctx, projKeyOrID)
+	if err != nil {
+		return store.Issue{}, err
+	}
+	if strings.TrimSpace(in.Title) == "" {
+		return store.Issue{}, fmt.Errorf("%w: issue title is required", ErrValidation)
+	}
+	if in.IssueType != "" && !domain.ValidIssueType(in.IssueType) {
+		return store.Issue{}, fmt.Errorf("%w: invalid issue_type %q", ErrValidation, in.IssueType)
+	}
+	if in.Priority != "" && !domain.ValidPriority(in.Priority) {
+		return store.Issue{}, fmt.Errorf("%w: invalid priority %q", ErrValidation, in.Priority)
+	}
+	if in.Status != "" && !domain.ValidIssueStatus(in.Status) {
+		return store.Issue{}, fmt.Errorf("%w: invalid status %q", ErrValidation, in.Status)
+	}
+	if in.Discipline != "" && !domain.ValidDiscipline(in.Discipline) {
+		return store.Issue{}, fmt.Errorf("%w: invalid discipline %q", ErrValidation, in.Discipline)
+	}
+
+	for i := range in.AcceptanceCriteria {
+		if in.AcceptanceCriteria[i].ID == "" {
+			in.AcceptanceCriteria[i].ID = uuid.NewString()
+		}
+	}
+
+	assignedBy := ""
+	if in.AssignedAgentID != "" {
+		assignedBy = "user"
+	}
+
+	iss, err := s.store.CreateIssue(ctx, store.Issue{
+		ID:                 uuid.NewString(),
+		ProjectID:          proj.ID,
+		EpicID:             in.EpicID,
+		ParentIssueID:      in.ParentIssueID,
+		IssueType:          in.IssueType,
+		Title:              strings.TrimSpace(in.Title),
+		Description:        in.Description,
+		AcceptanceCriteria: in.AcceptanceCriteria,
+		Discipline:         in.Discipline,
+		StoryPoints:        in.StoryPoints,
+		Priority:           in.Priority,
+		Labels:             in.Labels,
+		Status:             in.Status,
+		Ready:              in.Ready,
+		AssignedAgentID:    in.AssignedAgentID,
+		AssignedBy:         assignedBy,
+		ReporterUserID:     actorUserID,
+		BudgetUSD:          in.BudgetUSD,
+		CreatedByUserID:    actorUserID,
+	})
+	if err != nil {
+		return store.Issue{}, err
+	}
+
+	if err := s.store.RecordHistory(ctx, store.IssueHistory{
+		ID:          uuid.NewString(),
+		ProjectID:   proj.ID,
+		IssueID:     iss.ID,
+		ActorUserID: actorUserID,
+		Field:       "created",
+		NewValue:    string(iss.Status),
+	}); err != nil {
+		return store.Issue{}, err
+	}
+
+	s.bus.Publish(events.Event{Type: "issue.created", ProjectID: proj.ID, EntityID: iss.ID, Payload: iss})
+	return iss, nil
+}
+
+type UpdateIssueInput struct {
+	EpicID             *string                      `json:"epic_id"`
+	IssueType          *domain.IssueType            `json:"issue_type"`
+	Title              *string                      `json:"title"`
+	Description        *string                      `json:"description"`
+	AcceptanceCriteria *[]store.AcceptanceCriterion `json:"acceptance_criteria"`
+	Rank               *float64                     `json:"rank"`
+	Discipline         *domain.Discipline           `json:"discipline"`
+	StoryPoints        *int                         `json:"story_points"`
+	Priority           *domain.Priority             `json:"priority"`
+	Labels             *[]string                    `json:"labels"`
+	Status             *domain.IssueStatus          `json:"status"`
+	ExpectedStatus     *domain.IssueStatus          `json:"expected_status"`
+	MergeState         *domain.MergeState           `json:"merge_state"`
+	Ready              *bool                        `json:"ready"`
+	AssignedAgentID    *string                      `json:"assigned_agent_id"`
+	NeedsHuman         *bool                        `json:"needs_human"`
+	HumanReason        *string                      `json:"human_reason"`
+	BudgetUSD          *float64                     `json:"budget_usd"`
+}
+
+// UpdateIssue applies editable updates, optional CAS status transitions,
+// Jira field-level history recording, and live SSE broadcast.
+func (s *Service) UpdateIssue(ctx context.Context, projKeyOrID, issueIDOrKey, actorUserID string, in UpdateIssueInput) (store.Issue, error) {
+	proj, err := s.store.GetProjectByKeyOrID(ctx, projKeyOrID)
+	if err != nil {
+		return store.Issue{}, err
+	}
+	cur, err := s.store.GetIssue(ctx, proj.ID, issueIDOrKey)
+	if err != nil {
+		return store.Issue{}, err
+	}
+	next := cur
+	type change struct{ field, oldVal, newVal string }
+	var changes []change
+
+	if in.Title != nil && strings.TrimSpace(*in.Title) != "" && strings.TrimSpace(*in.Title) != cur.Title {
+		next.Title = strings.TrimSpace(*in.Title)
+		changes = append(changes, change{"title", cur.Title, next.Title})
+	}
+	if in.Description != nil && *in.Description != cur.Description {
+		next.Description = *in.Description
+		changes = append(changes, change{"description", "updated", "updated"})
+	}
+	if in.EpicID != nil && *in.EpicID != cur.EpicID {
+		next.EpicID = *in.EpicID
+		changes = append(changes, change{"epic", cur.EpicID, next.EpicID})
+	}
+	if in.IssueType != nil {
+		if !domain.ValidIssueType(*in.IssueType) {
+			return store.Issue{}, fmt.Errorf("%w: invalid issue_type", ErrValidation)
+		}
+		if *in.IssueType != cur.IssueType {
+			next.IssueType = *in.IssueType
+			changes = append(changes, change{"issue_type", string(cur.IssueType), string(next.IssueType)})
+		}
+	}
+	if in.Priority != nil {
+		if !domain.ValidPriority(*in.Priority) {
+			return store.Issue{}, fmt.Errorf("%w: invalid priority", ErrValidation)
+		}
+		if *in.Priority != cur.Priority {
+			next.Priority = *in.Priority
+			changes = append(changes, change{"priority", string(cur.Priority), string(next.Priority)})
+		}
+	}
+	if in.Discipline != nil {
+		if !domain.ValidDiscipline(*in.Discipline) {
+			return store.Issue{}, fmt.Errorf("%w: invalid discipline", ErrValidation)
+		}
+		if *in.Discipline != cur.Discipline {
+			next.Discipline = *in.Discipline
+			changes = append(changes, change{"discipline", string(cur.Discipline), string(next.Discipline)})
+		}
+	}
+	if in.StoryPoints != nil && *in.StoryPoints != cur.StoryPoints {
+		next.StoryPoints = *in.StoryPoints
+		changes = append(changes, change{"story_points", fmt.Sprintf("%d", cur.StoryPoints), fmt.Sprintf("%d", next.StoryPoints)})
+	}
+	if in.Labels != nil {
+		next.Labels = *in.Labels
+	}
+	if in.AcceptanceCriteria != nil {
+		ac := *in.AcceptanceCriteria
+		for i := range ac {
+			if ac[i].ID == "" {
+				ac[i].ID = uuid.NewString()
+			}
+		}
+		next.AcceptanceCriteria = ac
+	}
+	if in.Rank != nil {
+		next.Rank = *in.Rank
+	}
+	if in.Ready != nil && *in.Ready != cur.Ready {
+		next.Ready = *in.Ready
+		changes = append(changes, change{"ready", fmt.Sprintf("%v", cur.Ready), fmt.Sprintf("%v", next.Ready)})
+	}
+	if in.AssignedAgentID != nil && *in.AssignedAgentID != cur.AssignedAgentID {
+		next.AssignedAgentID = *in.AssignedAgentID
+		if next.AssignedAgentID != "" {
+			next.AssignedBy = "user"
+		} else {
+			next.AssignedBy = ""
+		}
+		changes = append(changes, change{"assignee", cur.AssignedAgentID, next.AssignedAgentID})
+	}
+	if in.Status != nil {
+		if !domain.ValidIssueStatus(*in.Status) {
+			return store.Issue{}, fmt.Errorf("%w: invalid status", ErrValidation)
+		}
+		if *in.Status != cur.Status {
+			next.Status = *in.Status
+			// Moving to approved queues merge automatically under non-manual autonomy.
+			if next.Status == domain.StatusApproved && next.MergeState == domain.MergeNone {
+				if proj.AutonomyMode == domain.AutonomyManual {
+					next.NeedsHuman = true
+					next.HumanReason = "QA approved — awaiting human merge approval"
+				} else {
+					next.MergeState = domain.MergeQueued
+				}
+			}
+			changes = append(changes, change{"status", string(cur.Status), string(next.Status)})
+		}
+	}
+	if in.MergeState != nil && *in.MergeState != cur.MergeState {
+		next.MergeState = *in.MergeState
+		changes = append(changes, change{"merge_state", string(cur.MergeState), string(next.MergeState)})
+	}
+	if in.NeedsHuman != nil {
+		next.NeedsHuman = *in.NeedsHuman
+	}
+	if in.HumanReason != nil {
+		next.HumanReason = *in.HumanReason
+	}
+	if in.BudgetUSD != nil && *in.BudgetUSD > 0 {
+		next.BudgetUSD = *in.BudgetUSD
+	}
+
+	var expected domain.IssueStatus
+	if in.ExpectedStatus != nil {
+		expected = *in.ExpectedStatus
+	}
+
+	updated, err := s.store.UpdateIssue(ctx, next, expected)
+	if err != nil {
+		return store.Issue{}, err
+	}
+
+	for _, ch := range changes {
+		if err := s.store.RecordHistory(ctx, store.IssueHistory{
+			ID:          uuid.NewString(),
+			ProjectID:   proj.ID,
+			IssueID:     updated.ID,
+			ActorUserID: actorUserID,
+			Field:       ch.field,
+			OldValue:    ch.oldVal,
+			NewValue:    ch.newVal,
+		}); err != nil {
+			return store.Issue{}, err
+		}
+	}
+
+	s.bus.Publish(events.Event{Type: "issue.updated", ProjectID: proj.ID, EntityID: updated.ID, Payload: updated})
+	return updated, nil
+}
+
+// AddIssueDependency enforces same-project isolation and acyclic DAG invariants.
+func (s *Service) AddIssueDependency(ctx context.Context, projKeyOrID, issueIDOrKey, dependsOnIDOrKey, linkType string) (store.IssueDependency, error) {
+	proj, err := s.store.GetProjectByKeyOrID(ctx, projKeyOrID)
+	if err != nil {
+		return store.IssueDependency{}, err
+	}
+	// Resolve BOTH issues strictly within proj.ID (fixes Shepherd v1's cross-project bypass!).
+	issue, err := s.store.GetIssue(ctx, proj.ID, issueIDOrKey)
+	if err != nil {
+		return store.IssueDependency{}, fmt.Errorf("%w: issue not in project", ErrCrossProject)
+	}
+	prereq, err := s.store.GetIssue(ctx, proj.ID, dependsOnIDOrKey)
+	if err != nil {
+		return store.IssueDependency{}, fmt.Errorf("%w: prerequisite issue not in project", ErrCrossProject)
+	}
+	if linkType == "" {
+		linkType = "blocks"
+	}
+	if linkType == "blocks" {
+		existingDeps, err := s.store.ListProjectDependencies(ctx, proj.ID)
+		if err != nil {
+			return store.IssueDependency{}, err
+		}
+		edges := make([]dag.Edge, 0, len(existingDeps))
+		for _, d := range existingDeps {
+			if d.LinkType != "blocks" {
+				continue
+			}
+			uDep, err1 := uuid.Parse(d.IssueID)
+			uPre, err2 := uuid.Parse(d.DependsOnIssueID)
+			if err1 == nil && err2 == nil {
+				edges = append(edges, dag.Edge{PrereqID: uPre, DependentID: uDep})
+			}
+		}
+		uIssue, _ := uuid.Parse(issue.ID)
+		uPrereq, _ := uuid.Parse(prereq.ID)
+		if err := dag.ValidateNoCycle(uIssue, uPrereq, edges); err != nil {
+			return store.IssueDependency{}, fmt.Errorf("%w: %v", ErrValidation, err)
+		}
+	}
+	dep := store.IssueDependency{
+		IssueID:          issue.ID,
+		DependsOnIssueID: prereq.ID,
+		ProjectID:        proj.ID,
+		LinkType:         linkType,
+	}
+	if err := s.store.AddDependency(ctx, dep); err != nil {
+		return store.IssueDependency{}, err
+	}
+	s.bus.Publish(events.Event{Type: "dependency.added", ProjectID: proj.ID, EntityID: issue.ID, Payload: dep})
+	return dep, nil
+}
+
+// --- Comments & @Agent Directing ---
+
+type AddCommentInput struct {
+	Body       string `json:"body"`
+	FilePath   string `json:"file_path"`
+	LineNumber int    `json:"line_number"`
+}
+
+type AddCommentResult struct {
+	Comment        store.IssueComment `json:"comment"`
+	DirectedAgents []store.Agent      `json:"directed_agents"`
+	QueuedRuns     []store.AgentRun   `json:"queued_runs"`
+}
+
+// AddComment posts a comment on an issue. Any @handle matching an enabled
+// project agent elevates the comment to a human-to-agent directive and enqueues
+// a directive run on that issue (wired directly into Milestone 2's Runner).
+func (s *Service) AddComment(ctx context.Context, projKeyOrID, issueIDOrKey, actorUserID string, in AddCommentInput) (AddCommentResult, error) {
+	proj, err := s.store.GetProjectByKeyOrID(ctx, projKeyOrID)
+	if err != nil {
+		return AddCommentResult{}, err
+	}
+	iss, err := s.store.GetIssue(ctx, proj.ID, issueIDOrKey)
+	if err != nil {
+		return AddCommentResult{}, err
+	}
+	body := strings.TrimSpace(in.Body)
+	if body == "" {
+		return AddCommentResult{}, fmt.Errorf("%w: comment body is required", ErrValidation)
+	}
+
+	mentions := domain.ExtractMentions(body)
+	var directed []store.Agent
+	for _, m := range mentions {
+		if ag, err := s.store.GetAgentByHandle(ctx, proj.ID, m); err == nil && ag.Enabled {
+			directed = append(directed, ag)
+		}
+	}
+
+	kind := domain.CommentRegular
+	if len(directed) > 0 {
+		kind = domain.CommentDirective
+	}
+
+	comment, err := s.store.CreateComment(ctx, store.IssueComment{
+		ID:           uuid.NewString(),
+		ProjectID:    proj.ID,
+		IssueID:      iss.ID,
+		AuthorUserID: actorUserID,
+		Kind:         kind,
+		Body:         body,
+		Mentions:     mentions,
+		FilePath:     strings.TrimSpace(in.FilePath),
+		LineNumber:   in.LineNumber,
+	})
+	if err != nil {
+		return AddCommentResult{}, err
+	}
+	// Resolve display author name for immediate response & SSE payload.
+	if u, err := s.store.GetUserByID(ctx, actorUserID); err == nil {
+		comment.AuthorName = u.DisplayName
+		comment.AuthorKind = "user"
+	}
+
+	var queuedRuns []store.AgentRun
+	for _, ag := range directed {
+		run, err := s.store.CreateAgentRun(ctx, store.AgentRun{
+			ID:            uuid.NewString(),
+			ProjectID:     proj.ID,
+			IssueID:       iss.ID,
+			AgentID:       ag.ID,
+			AgentName:     ag.Name,
+			Kind:          "directive",
+			Status:        "queued",
+			Provider:      ag.Provider,
+			Model:         ag.Model,
+			WorktreePath:  iss.WorktreePath,
+			PromptSummary: body,
+		})
+		if err != nil {
+			return AddCommentResult{}, err
+		}
+		_, _ = s.store.AppendRunEvent(ctx, run.ID, 1, "status", map[string]string{
+			"message": fmt.Sprintf("Directive queued for @%s from %s", ag.Handle, comment.AuthorName),
+		})
+		queuedRuns = append(queuedRuns, run)
+		s.bus.Publish(events.Event{Type: "run.queued", ProjectID: proj.ID, EntityID: run.ID, Payload: run})
+	}
+
+	s.bus.Publish(events.Event{Type: "comment.created", ProjectID: proj.ID, EntityID: iss.ID, Payload: comment})
+	return AddCommentResult{
+		Comment:        comment,
+		DirectedAgents: directed,
+		QueuedRuns:     queuedRuns,
+	}, nil
+}
+
+// --- Agents ---
+
+type CreateAgentInput struct {
+	Name         string            `json:"name"`
+	Handle       string            `json:"handle"`
+	Provider     string            `json:"provider"`
+	Model        string            `json:"model"`
+	CLICommand   string            `json:"cli_command"`
+	Role         domain.AgentRole  `json:"role"`
+	Discipline   domain.Discipline `json:"discipline"`
+	EffortTier   string            `json:"effort_tier"`
+	AvatarColor  string            `json:"avatar_color"`
+	SystemPrompt string            `json:"system_prompt"`
+}
+
+func (s *Service) CreateAgent(ctx context.Context, projKeyOrID string, in CreateAgentInput) (store.Agent, error) {
+	proj, err := s.store.GetProjectByKeyOrID(ctx, projKeyOrID)
+	if err != nil {
+		return store.Agent{}, err
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		return store.Agent{}, fmt.Errorf("%w: agent name is required", ErrValidation)
+	}
+	handle := strings.TrimPrefix(strings.TrimSpace(in.Handle), "@")
+	if handle == "" {
+		handle = domain.Slugify(name)
+	}
+	if in.Role != "" && !domain.ValidAgentRole(in.Role) {
+		return store.Agent{}, fmt.Errorf("%w: invalid role", ErrValidation)
+	}
+	if in.Discipline != "" && !domain.ValidDiscipline(in.Discipline) {
+		return store.Agent{}, fmt.Errorf("%w: invalid discipline", ErrValidation)
+	}
+	ag, err := s.store.CreateAgent(ctx, store.Agent{
+		ID:           uuid.NewString(),
+		ProjectID:    proj.ID,
+		Name:         name,
+		Handle:       handle,
+		Provider:     strings.TrimSpace(in.Provider),
+		Model:        strings.TrimSpace(in.Model),
+		CLICommand:   strings.TrimSpace(in.CLICommand),
+		Role:         in.Role,
+		Discipline:   in.Discipline,
+		EffortTier:   strings.TrimSpace(in.EffortTier),
+		AvatarColor:  strings.TrimSpace(in.AvatarColor),
+		SystemPrompt: in.SystemPrompt,
+		Status:       "idle",
+		Enabled:      true,
+	})
+	if err != nil {
+		return store.Agent{}, err
+	}
+	s.bus.Publish(events.Event{Type: "agent.created", ProjectID: proj.ID, EntityID: ag.ID, Payload: ag})
+	return ag, nil
+}
+
+func initialsOf(name string) string {
+	parts := strings.Fields(name)
+	if len(parts) == 0 {
+		return "U"
+	}
+	if len(parts) == 1 {
+		r := []rune(parts[0])
+		if len(r) >= 2 {
+			return strings.ToUpper(string(r[:2]))
+		}
+		return strings.ToUpper(string(r))
+	}
+	return strings.ToUpper(string([]rune(parts[0])[0]) + string([]rune(parts[len(parts)-1])[0]))
+}
