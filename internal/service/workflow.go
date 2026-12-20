@@ -11,6 +11,7 @@ import (
 	"github.com/fabianrwx/cadence/internal/auth"
 	"github.com/fabianrwx/cadence/internal/domain"
 	"github.com/fabianrwx/cadence/internal/events"
+	"github.com/fabianrwx/cadence/internal/intelligence"
 	"github.com/fabianrwx/cadence/internal/store"
 	"github.com/fabianrwx/cadence/internal/vcs"
 )
@@ -234,6 +235,15 @@ func (s *Service) SubmitQAVerdict(ctx context.Context, projKeyOrID, issueKeyOrID
 		Kind:          domain.CommentQAVerdict,
 		Body:          fmt.Sprintf("**QA Verdict: %s**\n\n%s", v, strings.TrimSpace(feedback)),
 	})
+	// Automatically capture recurrence-pruned engineering lesson from QA rejections!
+	if v == "CHANGES_REQUESTED" && strings.TrimSpace(feedback) != "" {
+		_, _ = intelligence.RecordFailureLesson(
+			ctx, s.store, proj.ID, updated.ID, "qa_rejection",
+			string(updated.Discipline), updated.BranchName,
+			fmt.Sprintf("QA rejection on %s by @%s", updated.Key, ag.Handle),
+			strings.TrimSpace(feedback),
+		)
+	}
 	_ = s.store.RecordHistory(ctx, store.IssueHistory{
 		ID:           uuid.NewString(),
 		ProjectID:    proj.ID,

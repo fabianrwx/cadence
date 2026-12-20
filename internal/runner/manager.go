@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -298,11 +299,16 @@ func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRu
 	}
 
 	var mcpCfg string
+	var mcpURL, mcpToken string
 	if proj.RootDir != "" {
 		candidate := filepath.Join(proj.RootDir, ".mcp.json")
-		if _, err := os.Stat(candidate); err == nil {
+		if raw, err := os.ReadFile(candidate); err == nil {
 			mcpCfg = candidate
+			mcpURL, mcpToken = extractCadenceMCPFromConfig(raw)
 		}
+	}
+	if mcpURL != "" && mcpToken != "" {
+		extraEnv = append(extraEnv, "CADENCE_MCP_URL="+mcpURL, "CADENCE_MCP_TOKEN="+mcpToken)
 	}
 
 	handle, err := m.runner.Start(context.Background(), RunRequest{
@@ -361,12 +367,16 @@ func (m *Manager) Cancel(runID string) error {
 }
 
 func (m *Manager) supervise(proj store.Project, iss store.Issue, ag store.Agent, runRec store.AgentRun, handle RunHandle, releaseSlot func()) {
-	defer func() {
-		m.mu.Lock()
-		delete(m.active, runRec.ID)
-		m.mu.Unlock()
-		releaseSlot()
-	}()
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			m.mu.Lock()
+			delete(m.active, runRec.ID)
+			m.mu.Unlock()
+			releaseSlot()
+		})
+	}
+	defer release()
 
 	ctx := context.Background()
 	seq := 0
@@ -492,15 +502,21 @@ func (m *Manager) supervise(proj store.Project, iss store.Issue, ag store.Agent,
 	}
 	_, _ = m.store.UpdateAgent(ctx, ag)
 
+	// Release active issue/project slot BEFORE publishing run.finished so
+	// Orchestrator reacting to run.finished never sees a stale HasActiveIssueRun!
+	release()
+
 	m.bus.Publish(events.Event{
 		Type:      "run.finished",
 		ProjectID: proj.ID,
 		EntityID:  runRec.ID,
 		Payload: map[string]any{
-			"run_id":   runRec.ID,
-			"issue_id": iss.ID,
-			"status":   finalStatus,
-			"cost_usd": res.CostUSD,
+			"run_id":    runRec.ID,
+			"issue_id":  iss.ID,
+			"kind":      runRec.Kind,
+			"status":    finalStatus,
+			"exit_code": res.ExitCode,
+			"cost_usd":  res.CostUSD,
 		},
 	})
 }
@@ -539,6 +555,31 @@ func buildIssuePrompt(proj store.Project, iss store.Issue, ag store.Agent, kind 
 	b.WriteString("1. You are already inside the isolated Git worktree checked out on branch " + iss.BranchName + ".\n")
 	b.WriteString("2. Implement all requirements and acceptance criteria cleanly, and write/run automated tests to verify.\n")
 	b.WriteString("3. Stage and commit all changes (`git add -A && git commit -m \"...\"`) on this branch.\n")
-	b.WriteString("4. If Cadence MCP tools are available, call `cadence_submit_for_review` with issue_key=" + iss.Key + " and agent_handle=" + ag.Handle + "; otherwise finish with a concise summary of files changed and test results.\n")
+	b.WriteString("4. If Cadence MCP tools are available, call `cadence_submit_for_review` with issue_key=" + iss.Key + " and agent_handle=" + ag.Handle + ". ")
+	b.WriteString("If MCP tools are not loaded in your CLI, submit via: `curl -sf -X POST \"$CADENCE_MCP_URL\" -H \"Authorization: Bearer $CADENCE_MCP_TOKEN\" -H \"Content-Type: application/json\" -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cadence_submit_for_review\",\"arguments\":{\"issue_key\":\"" + iss.Key + "\",\"agent_handle\":\"" + ag.Handle + "\",\"summary\":\"<concise summary>\"}}}'`.\n")
 	return b.String()
+}
+
+func extractCadenceMCPFromConfig(raw []byte) (endpoint, token string) {
+	var doc struct {
+		MCPServers map[string]struct {
+			Args []string `json:"args"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return "", ""
+	}
+	srv, ok := doc.MCPServers["cadence"]
+	if !ok {
+		return "", ""
+	}
+	for i := 0; i < len(srv.Args)-1; i++ {
+		switch srv.Args[i] {
+		case "--url":
+			endpoint = srv.Args[i+1]
+		case "--token":
+			token = srv.Args[i+1]
+		}
+	}
+	return endpoint, token
 }

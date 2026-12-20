@@ -204,7 +204,7 @@ func TestAutonomousSDLCLoopsRecoveryAndEpicDecompose(t *testing.T) {
 
 	time.Sleep(50 * time.Millisecond)
 
-	// 4. Verify QA CHANGES_REQUESTED auto-resumes developer with feedback!
+	// 4. Verify QA CHANGES_REQUESTED auto-resumes developer with feedback AND records a qa_rejection memory!
 	if _, err := svc.SubmitQAVerdict(ctx, proj.Key, i1.Key, qaReq.AgentHandle, "CHANGES_REQUESTED", "Add nil guard in Store.Record"); err != nil {
 		t.Fatal(err)
 	}
@@ -213,6 +213,10 @@ func TestAutonomousSDLCLoopsRecoveryAndEpicDecompose(t *testing.T) {
 	})
 	if reworkReq.ResumeID == "" {
 		t.Fatal("expected rework dispatch to pass --resume session ID from prior run")
+	}
+	mems, _ := st.ListEffectiveMemories(ctx, proj.ID, 10)
+	if len(mems) == 0 || mems[0].SourceKind != "qa_rejection" {
+		t.Fatalf("expected automatic qa_rejection memory recorded, got %+v", mems)
 	}
 
 	time.Sleep(50 * time.Millisecond)

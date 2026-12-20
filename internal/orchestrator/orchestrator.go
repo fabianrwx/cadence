@@ -106,7 +106,28 @@ func (o *Orchestrator) handleEvent(ctx context.Context, ev events.Event) {
 		if !ok {
 			return
 		}
-		go o.reactToIssueUpdate(ctx, iss)
+		go o.reactToIssueUpdate(ctx, iss, "")
+
+	case "run.finished":
+		// Re-check issue transitions strictly AFTER the finishing run released
+		// its active slot (prevents the race where an agent calls MCP
+		// submit_for_review or submit_qa_verdict right before exiting).
+		m, ok := ev.Payload.(map[string]any)
+		if !ok {
+			return
+		}
+		issueID, _ := m["issue_id"].(string)
+		finishedKind, _ := m["kind"].(string)
+		if issueID == "" || ev.ProjectID == "" {
+			return
+		}
+		go func() {
+			iss, err := o.store.GetIssue(ctx, ev.ProjectID, issueID)
+			if err != nil {
+				return
+			}
+			o.reactToIssueUpdate(ctx, iss, finishedKind)
+		}()
 	}
 }
 
@@ -144,7 +165,7 @@ func (o *Orchestrator) dispatchQueuedDirective(ctx context.Context, queued store
 	}
 }
 
-func (o *Orchestrator) reactToIssueUpdate(ctx context.Context, iss store.Issue) {
+func (o *Orchestrator) reactToIssueUpdate(ctx context.Context, iss store.Issue, finishedRunKind string) {
 	proj, err := o.store.GetProjectByKeyOrID(ctx, iss.ProjectID)
 	if err != nil || proj.AutonomyMode == domain.AutonomyManual {
 		return
@@ -153,13 +174,19 @@ func (o *Orchestrator) reactToIssueUpdate(ctx context.Context, iss store.Issue) 
 	switch iss.Status {
 	case domain.StatusInReview:
 		// Auto-dispatch independent QA Reviewer!
-		if o.runs.HasActiveIssueRun(iss.ID) {
+		// Never immediately re-dispatch QA if a QA review run just exited without changing status.
+		if finishedRunKind == "review" || o.runs.HasActiveIssueRun(iss.ID) {
 			return
 		}
 		o.dispatchQAReviewer(ctx, proj, iss)
 
 	case domain.StatusInProgress:
 		// Auto-resume Developer after QA rejection (review_rounds > 0) or post-merge heal failure!
+		// Guard against infinite loops: if an implement/heal/directive run just finished without
+		// moving out of in_progress, do NOT immediately re-dispatch it.
+		if finishedRunKind == "implement" || finishedRunKind == "heal" || finishedRunKind == "directive" {
+			return
+		}
 		if o.runs.HasActiveIssueRun(iss.ID) || iss.AssignedAgentID == "" {
 			return
 		}
