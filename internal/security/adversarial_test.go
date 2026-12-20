@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -238,5 +239,50 @@ func TestAdversarial_KeyRotationAndBackupRestoreDrill(t *testing.T) {
 	}
 	if pt, err := secret.Decrypt(backProj.GitCredentialEncrypted, k1); err != nil || pt != "ghp_drill_secret_123" {
 		t.Fatalf("restored backup decrypt failed: %q err=%v", pt, err)
+	}
+}
+
+// T6: CloneRepo & FetchOrigin reject non-HTTPS schemes, git flag smuggling, embedded URL creds,
+// unallowlisted unauthenticated SSRF hosts, and non-empty destination directories.
+func TestAdversarial_CloneURLValidationAndFailClosedGuards(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	badURLs := []string{
+		"file:///etc/passwd",
+		"ext::sh -c id% /tmp/x",
+		"ssh://git@github.com/org/repo.git",
+		"--upload-pack=touch /tmp/pwn",
+		"https://user:ghp_leaked@github.com/org/repo.git",
+		"https://github.com",
+		"https://github.com/",
+		"http://169.254.169.254/latest/meta-data",
+	}
+	for _, u := range badURLs {
+		if err := vcs.CloneRepo(ctx, u, filepath.Join(t.TempDir(), "out"), nil, []string{"https://github.com"}); err == nil {
+			t.Fatalf("CRITICAL: expected CloneRepo to reject malicious URL %q", u)
+		}
+	}
+
+	// Unauthenticated clone to unapproved host MUST fail closed (SSRF guard).
+	if err := vcs.CloneRepo(ctx, "https://internal.corp/repo.git", filepath.Join(t.TempDir(), "out"), nil, []string{"https://github.com"}); err == nil {
+		t.Fatal("CRITICAL: unauthenticated CloneRepo bypassed host allowlist")
+	}
+
+	// Non-empty target directory MUST NOT be overwritten.
+	nonEmpty := t.TempDir()
+	if err := os.WriteFile(filepath.Join(nonEmpty, "keep.txt"), []byte("important"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := vcs.CloneRepo(ctx, "https://github.com/org/repo.git", nonEmpty, nil, []string{"https://github.com"}); err == nil {
+		t.Fatal("CRITICAL: CloneRepo did not refuse non-empty target directory")
+	}
+	if _, err := os.Stat(filepath.Join(nonEmpty, "keep.txt")); err != nil {
+		t.Fatalf("CRITICAL: CloneRepo modified/deleted existing files in target directory: %v", err)
+	}
+
+	// FetchOrigin rejects unapproved hosts fail-closed before running git.
+	if _, err := vcs.FetchOrigin(ctx, t.TempDir(), "https://evil.example/repo.git", "main", nil, []string{"https://github.com"}); err == nil {
+		t.Fatal("CRITICAL: FetchOrigin bypassed host allowlist")
 	}
 }

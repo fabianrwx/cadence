@@ -115,6 +115,8 @@ func runServe(args []string) error {
 
 	bus := events.NewBus()
 	svc := service.New(st, bus, encKey)
+	svc.SetReposDir(filepath.Join(*dataDir, "repos"))
+	svc.SetManagedReposOnly(*authMode == "team")
 	if *seedDemo {
 		if err := seedSampleProject(ctx, svc); err != nil {
 			log.Printf("seed warning: %v", err)

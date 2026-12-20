@@ -16,6 +16,7 @@ import type {
   PreviewInstance,
   Project,
   ProjectDAG,
+  SyncResult,
   User,
   WorktreeInfo,
 } from './types'
@@ -40,7 +41,8 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getMe: () => request<{ auth_mode: string; user: User }>('/api/auth/me'),
+  getMe: () =>
+    request<{ auth_mode: string; user: User; repos_dir?: string; managed_repos_only?: boolean }>('/api/auth/me'),
   login: (username: string, password: string) =>
     request<{ user: User }>('/api/auth/login', {
       method: 'POST',
@@ -53,6 +55,8 @@ export const api = {
     request<Project>('/api/projects', { method: 'POST', body: JSON.stringify(payload) }),
   updateProject: (key: string, payload: Record<string, unknown>) =>
     request<Project>(`/api/projects/${key}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  syncProjectRepo: (key: string) =>
+    request<SyncResult>(`/api/projects/${key}/repo/sync`, { method: 'POST' }),
   deleteProject: (key: string) =>
     request<{ deleted: boolean }>(`/api/projects/${key}`, { method: 'DELETE' }),
 
@@ -239,6 +243,10 @@ export function useProjectEvents(projectKey: string | undefined) {
     })
     es.addEventListener('project.updated', () => {
       void qc.invalidateQueries({ queryKey: ['projects'] })
+    })
+    es.addEventListener('project.synced', () => {
+      void qc.invalidateQueries({ queryKey: ['worktrees', projectKey] })
+      void qc.invalidateQueries({ queryKey: ['audit', projectKey] })
     })
     es.onerror = () => setConnected(false)
 

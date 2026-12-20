@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -20,21 +22,25 @@ import (
 	"github.com/fabianrwx/cadence/internal/hostallow"
 	"github.com/fabianrwx/cadence/internal/secret"
 	"github.com/fabianrwx/cadence/internal/store"
+	"github.com/fabianrwx/cadence/internal/vcs"
 	"github.com/fabianrwx/cadence/presets"
 )
 
 var (
-	ErrValidation    = errors.New("validation error")
-	ErrForbidden     = errors.New("forbidden")
-	ErrUnauthorized  = errors.New("unauthorized")
-	ErrCrossProject  = errors.New("cross-project reference rejected")
+	ErrValidation   = errors.New("validation error")
+	ErrForbidden    = errors.New("forbidden")
+	ErrUnauthorized = errors.New("unauthorized")
+	ErrCrossProject = errors.New("cross-project reference rejected")
+	ErrGitOperation = errors.New("git operation failed")
 )
 
 // Service orchestrates all core domain operations.
 type Service struct {
-	store  *store.Store
-	bus    *events.Bus
-	encKey []byte
+	store            *store.Store
+	bus              *events.Bus
+	encKey           []byte
+	reposDir         string
+	managedReposOnly bool
 }
 
 // New creates a shared Service instance.
@@ -47,6 +53,22 @@ func New(st *store.Store, bus *events.Bus, encKey []byte) *Service {
 
 func (s *Service) Store() *store.Store { return s.store }
 func (s *Service) Bus() *events.Bus    { return s.bus }
+
+// SetReposDir configures the base directory where Cadence stores managed clones
+// (typically <data-dir>/repos).
+func (s *Service) SetReposDir(dir string) {
+	s.reposDir = strings.TrimSpace(dir)
+}
+
+func (s *Service) ReposDir() string { return s.reposDir }
+
+// SetManagedReposOnly restricts repository clone destinations to subdirectories
+// of ReposDir (enabled in multi-user team mode to prevent arbitrary disk writes).
+func (s *Service) SetManagedReposOnly(v bool) {
+	s.managedReposOnly = v
+}
+
+func (s *Service) ManagedReposOnly() bool { return s.managedReposOnly }
 
 // --- Auth & Users ---
 
@@ -155,6 +177,7 @@ type CreateProjectInput struct {
 	RootDir               string              `json:"root_dir"`
 	DefaultBranch         string              `json:"default_branch"`
 	RepoURL               string              `json:"repo_url"`
+	CloneRepo             bool                `json:"clone_repo"`
 	GitUsername           string              `json:"git_username"`
 	GitToken              string              `json:"git_token"`
 	AllowedHosts          []string            `json:"allowed_hosts"`
@@ -163,6 +186,50 @@ type CreateProjectInput struct {
 	BudgetLimitUSD        float64             `json:"budget_limit_usd"`
 	DefaultIssueBudgetUSD float64             `json:"default_issue_budget_usd"`
 	SeedStarterAgents     bool                `json:"seed_starter_agents"`
+}
+
+func (s *Service) resolveCloneTarget(projectKey, requestedRootDir string) (string, error) {
+	req := strings.TrimSpace(requestedRootDir)
+	if req == "" {
+		if s.reposDir == "" {
+			return "", fmt.Errorf("%w: managed repositories directory is not configured; provide root_dir", ErrValidation)
+		}
+		baseAbs, err := filepath.Abs(s.reposDir)
+		if err != nil {
+			return "", fmt.Errorf("%w: invalid managed repositories directory: %v", ErrValidation, err)
+		}
+		target := filepath.Join(baseAbs, strings.ToLower(projectKey))
+		if !isPathWithinDir(target, baseAbs) {
+			return "", fmt.Errorf("%w: invalid clone destination path", ErrValidation)
+		}
+		return target, nil
+	}
+
+	if strings.HasPrefix(req, "-") {
+		return "", fmt.Errorf("%w: invalid target directory", ErrValidation)
+	}
+	absTarget, err := filepath.Abs(req)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid target directory: %v", ErrValidation, err)
+	}
+	if s.managedReposOnly {
+		if s.reposDir == "" {
+			return "", fmt.Errorf("%w: custom clone paths are disabled in team mode", ErrForbidden)
+		}
+		baseAbs, err := filepath.Abs(s.reposDir)
+		if err != nil || !isPathWithinDir(absTarget, baseAbs) {
+			return "", fmt.Errorf("%w: clone destination must be inside the server's managed repositories directory", ErrForbidden)
+		}
+	}
+	return absTarget, nil
+}
+
+func isPathWithinDir(target, baseDir string) bool {
+	rel, err := filepath.Rel(baseDir, target)
+	if err != nil {
+		return false
+	}
+	return rel != "" && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func (s *Service) CreateProject(ctx context.Context, in CreateProjectInput) (store.Project, error) {
@@ -182,8 +249,26 @@ func (s *Service) CreateProject(ctx context.Context, in CreateProjectInput) (sto
 	if len(rejected) > 0 {
 		return store.Project{}, fmt.Errorf("%w: rejected allowed_hosts: %s", ErrValidation, strings.Join(rejected, "; "))
 	}
-	if len(hosts) == 0 && in.RepoURL != "" {
-		if h := hostallow.HostFromRepoURL(in.RepoURL); h != "" {
+
+	repoURL := strings.TrimSpace(in.RepoURL)
+	rootDir := strings.TrimSpace(in.RootDir)
+	defaultBranch := strings.TrimSpace(in.DefaultBranch)
+	gitUser := strings.TrimSpace(in.GitUsername)
+	gitToken := strings.TrimSpace(in.GitToken)
+
+	var cloneHost string
+	if in.CloneRepo {
+		cloneHost, err = vcs.ValidateCloneURL(repoURL)
+		if err != nil {
+			return store.Project{}, fmt.Errorf("%w: %v", ErrValidation, err)
+		}
+		if len(hosts) == 0 {
+			hosts = []string{cloneHost}
+		} else if !hostallow.Contains(hosts, cloneHost) {
+			return store.Project{}, fmt.Errorf("%w: repository host %q is not in allowed_hosts", ErrValidation, cloneHost)
+		}
+	} else if len(hosts) == 0 && repoURL != "" {
+		if h := hostallow.HostFromRepoURL(repoURL); h != "" {
 			if norm, err := hostallow.Normalize(h); err == nil {
 				hosts = []string{norm}
 			}
@@ -191,11 +276,11 @@ func (s *Service) CreateProject(ctx context.Context, in CreateProjectInput) (sto
 	}
 
 	var encCred string
-	if strings.TrimSpace(in.GitToken) != "" {
+	if gitToken != "" {
 		if len(s.encKey) != 32 {
 			return store.Project{}, fmt.Errorf("%w: credential encryption key not configured", ErrValidation)
 		}
-		encCred, err = secret.Encrypt(strings.TrimSpace(in.GitToken), s.encKey)
+		encCred, err = secret.Encrypt(gitToken, s.encKey)
 		if err != nil {
 			return store.Project{}, fmt.Errorf("encrypt git credential: %w", err)
 		}
@@ -206,18 +291,56 @@ func (s *Service) CreateProject(ctx context.Context, in CreateProjectInput) (sto
 		return store.Project{}, err
 	}
 
+	var clonedTarget string
+	if in.CloneRepo {
+		// Fail fast on duplicate key before running network/disk git clone.
+		if _, existingErr := s.store.GetProjectByKeyOrID(ctx, key); existingErr == nil {
+			return store.Project{}, fmt.Errorf("%w: project key or slug already exists", store.ErrConflict)
+		} else if !errors.Is(existingErr, store.ErrNotFound) {
+			return store.Project{}, existingErr
+		}
+
+		targetDir, err := s.resolveCloneTarget(key, rootDir)
+		if err != nil {
+			return store.Project{}, err
+		}
+
+		var cred *vcs.Credential
+		if gitToken != "" {
+			u := gitUser
+			if u == "" {
+				u = "x-access-token"
+			}
+			cred = &vcs.Credential{Username: u, Password: gitToken}
+		}
+
+		cloneCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		if err := vcs.CloneRepo(cloneCtx, repoURL, targetDir, cred, hosts); err != nil {
+			return store.Project{}, fmt.Errorf("%w: %v", ErrGitOperation, err)
+		}
+		clonedTarget = targetDir
+		rootDir = targetDir
+
+		if defaultBranch == "" {
+			if detected, bErr := vcs.CurrentBranch(ctx, targetDir); bErr == nil && detected != "" {
+				defaultBranch = detected
+			}
+		}
+	}
+
 	proj, err := s.store.CreateProject(ctx, store.Project{
 		ID:                     uuid.NewString(),
 		Key:                    key,
 		Slug:                   strings.ToLower(key),
 		Name:                   name,
 		Description:            strings.TrimSpace(in.Description),
-		RootDir:                strings.TrimSpace(in.RootDir),
-		DefaultBranch:          strings.TrimSpace(in.DefaultBranch),
+		RootDir:                rootDir,
+		DefaultBranch:          defaultBranch,
 		Stack:                  in.Stack,
 		APITokenHash:           apiTokenHash,
-		RepoURL:                strings.TrimSpace(in.RepoURL),
-		GitUsername:            strings.TrimSpace(in.GitUsername),
+		RepoURL:                repoURL,
+		GitUsername:            gitUser,
 		GitCredentialEncrypted: encCred,
 		AllowedHosts:           hosts,
 		AutonomyMode:           in.AutonomyMode,
@@ -225,7 +348,25 @@ func (s *Service) CreateProject(ctx context.Context, in CreateProjectInput) (sto
 		DefaultIssueBudgetUSD:  in.DefaultIssueBudgetUSD,
 	})
 	if err != nil {
+		if clonedTarget != "" {
+			_ = os.RemoveAll(clonedTarget)
+		}
 		return store.Project{}, err
+	}
+
+	if in.CloneRepo {
+		if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+			ID:        uuid.NewString(),
+			ProjectID: proj.ID,
+			ActorType: "user",
+			ActorID:   "project-create",
+			Action:    "git_repo_clone",
+			Host:      cloneHost,
+			Result:    "allowed",
+			Reason:    "cloned into " + proj.RootDir,
+		}); auditErr != nil {
+			return store.Project{}, fmt.Errorf("record clone audit event: %w", auditErr)
+		}
 	}
 
 	if in.SeedStarterAgents {
@@ -253,6 +394,84 @@ func (s *Service) CreateProject(ctx context.Context, in CreateProjectInput) (sto
 
 	s.bus.Publish(events.Event{Type: "project.created", ProjectID: proj.ID, EntityID: proj.ID, Payload: proj})
 	return proj, nil
+}
+
+// SyncProjectRepo fetches pruned refs from the project's allowlisted remote URL
+// (outside any DB transaction) and fast-forwards the default branch if clean.
+func (s *Service) SyncProjectRepo(ctx context.Context, keyOrID, actorID string) (vcs.SyncResult, error) {
+	proj, err := s.store.GetProjectByKeyOrID(ctx, keyOrID)
+	if err != nil {
+		return vcs.SyncResult{}, err
+	}
+	if strings.TrimSpace(proj.RootDir) == "" {
+		return vcs.SyncResult{}, fmt.Errorf("%w: project has no local repository directory configured", ErrValidation)
+	}
+	if strings.TrimSpace(proj.RepoURL) == "" {
+		return vcs.SyncResult{}, fmt.Errorf("%w: project has no remote repository URL configured", ErrValidation)
+	}
+
+	host, err := vcs.ValidateCloneURL(proj.RepoURL)
+	if err != nil {
+		return vcs.SyncResult{}, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+	if !hostallow.Contains(proj.AllowedHosts, host) {
+		return vcs.SyncResult{}, fmt.Errorf("%w: repository host %q is not in project's allowed_hosts", ErrValidation, host)
+	}
+
+	var cred *vcs.Credential
+	if proj.GitCredentialEncrypted != "" {
+		if len(s.encKey) != 32 {
+			return vcs.SyncResult{}, fmt.Errorf("%w: credential encryption key not configured", ErrValidation)
+		}
+		tok, decErr := secret.Decrypt(proj.GitCredentialEncrypted, s.encKey)
+		if decErr != nil {
+			return vcs.SyncResult{}, fmt.Errorf("decrypt git credential: %w", decErr)
+		}
+		user := proj.GitUsername
+		if user == "" {
+			user = "x-access-token"
+		}
+		cred = &vcs.Credential{Username: user, Password: tok}
+	}
+
+	fetchCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	res, err := vcs.FetchOrigin(fetchCtx, proj.RootDir, proj.RepoURL, proj.DefaultBranch, cred, proj.AllowedHosts)
+	if err != nil {
+		if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+			ID:        uuid.NewString(),
+			ProjectID: proj.ID,
+			ActorType: "user",
+			ActorID:   actorID,
+			Action:    "git_repo_sync",
+			Host:      host,
+			Result:    "error",
+			Reason:    err.Error(),
+		}); auditErr != nil {
+			return vcs.SyncResult{}, fmt.Errorf("%w: %v (and audit log failed: %v)", ErrGitOperation, err, auditErr)
+		}
+		return vcs.SyncResult{}, fmt.Errorf("%w: %v", ErrGitOperation, err)
+	}
+
+	reason := "fetched origin"
+	if res.FastForwarded {
+		reason = "fast-forwarded " + res.Branch + " to " + res.HeadSHA
+	}
+	if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+		ID:        uuid.NewString(),
+		ProjectID: proj.ID,
+		ActorType: "user",
+		ActorID:   actorID,
+		Action:    "git_repo_sync",
+		Host:      host,
+		Result:    "allowed",
+		Reason:    reason,
+	}); auditErr != nil {
+		return vcs.SyncResult{}, fmt.Errorf("record sync audit event: %w", auditErr)
+	}
+
+	s.bus.Publish(events.Event{Type: "project.synced", ProjectID: proj.ID, EntityID: proj.ID, Payload: res})
+	return res, nil
 }
 
 type UpdateProjectInput struct {

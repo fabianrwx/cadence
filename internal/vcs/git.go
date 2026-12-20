@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/fabianrwx/cadence/internal/hostallow"
 )
@@ -183,31 +185,203 @@ func EnsureLocalExclude(ctx context.Context, repoDir, pattern string) error {
 	return err
 }
 
-// CloneRepo clones repoURL into targetDir using host-allowlisted, host-scoped HTTPS auth.
+// ValidateCloneURL validates that repoURL is a safe HTTP(S) Git remote URL
+// without git flag smuggling, unsupported schemes (file://, ext::, ssh://),
+// or embedded credentials. Returns the normalized scheme://host.
+func ValidateCloneURL(repoURL string) (string, error) {
+	uStr := strings.TrimSpace(repoURL)
+	if uStr == "" {
+		return "", errors.New("vcs: repository URL is required")
+	}
+	if strings.HasPrefix(uStr, "-") {
+		return "", errors.New("vcs: invalid repository URL")
+	}
+	u, err := url.Parse(uStr)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("vcs: invalid repository URL %q", uStr)
+	}
+	if u.User != nil {
+		return "", errors.New("vcs: repository URL must not embed credentials; provide username and token separately")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return "", fmt.Errorf("vcs: unsupported repository URL scheme %q (only https is allowed)", scheme)
+	}
+	if strings.Trim(u.Path, "/") == "" {
+		return "", fmt.Errorf("vcs: repository URL %q must include a repository path", uStr)
+	}
+	host := hostallow.HostFromRepoURL(uStr)
+	normHost, err := hostallow.Normalize(host)
+	if err != nil {
+		return "", fmt.Errorf("vcs: %w", err)
+	}
+	return normHost, nil
+}
+
+func allowedGitProtocols() string {
+	if hostallow.InsecureEnabled() {
+		return "https:http"
+	}
+	return "https"
+}
+
+func runGitNetwork(ctx context.Context, dir, repoURL string, cred *Credential, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	extra := append([]string{"GIT_ALLOW_PROTOCOL=" + allowedGitProtocols()}, GitAuthEnv(repoURL, cred)...)
+	cmd.Env = MinimalGitEnv(extra...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 3 * time.Second
+
+	out, err := cmd.CombinedOutput()
+	msg := string(out)
+	if cred != nil && cred.Password != "" {
+		msg = strings.ReplaceAll(msg, cred.Password, "***")
+	}
+	if err != nil {
+		return strings.TrimSpace(msg), err
+	}
+	return strings.TrimSpace(msg), nil
+}
+
+// CloneRepo clones repoURL into targetDir using fail-closed host allowlisting,
+// protocol restriction (https only by default), Setpgid process cleanup, and
+// host-scoped HTTPS auth. Partial clones are cleaned up on failure.
 func CloneRepo(ctx context.Context, repoURL, targetDir string, cred *Credential, allowedHosts []string) error {
+	repoURL = strings.TrimSpace(repoURL)
+	targetDir = strings.TrimSpace(targetDir)
 	if repoURL == "" || targetDir == "" {
 		return errors.New("vcs: repoURL and targetDir are required")
 	}
-	if cred != nil && !cred.IsZero() {
-		host := hostallow.HostFromRepoURL(repoURL)
-		if !hostallow.Contains(allowedHosts, host) {
-			return fmt.Errorf("vcs: refusing to clone %s: host %q is not in project's allowed hosts", repoURL, host)
-		}
+	if strings.HasPrefix(targetDir, "-") {
+		return errors.New("vcs: invalid target directory")
 	}
-	if err := os.MkdirAll(filepath.Dir(targetDir), 0o755); err != nil {
+	host, err := ValidateCloneURL(repoURL)
+	if err != nil {
+		return err
+	}
+	if !hostallow.Contains(allowedHosts, host) {
+		return fmt.Errorf("vcs: refusing to clone %s: host %q is not in project's allowed hosts", repoURL, host)
+	}
+
+	if info, statErr := os.Stat(targetDir); statErr == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("vcs: target path %s already exists and is not a directory", targetDir)
+		}
+		entries, readErr := os.ReadDir(targetDir)
+		if readErr != nil {
+			return fmt.Errorf("vcs: read target directory: %w", readErr)
+		}
+		if len(entries) > 0 {
+			return fmt.Errorf("vcs: target directory %s already exists and is not empty", targetDir)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("vcs: stat target directory: %w", statErr)
+	}
+
+	parentDir := filepath.Dir(targetDir)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
 		return fmt.Errorf("vcs: mkdir parent: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, "git", "clone", "--quiet", repoURL, targetDir)
-	cmd.Env = MinimalGitEnv(GitAuthEnv(repoURL, cred)...)
-	out, err := cmd.CombinedOutput()
+
+	// Clone into a private sibling staging directory and atomically rename into
+	// targetDir so failed or racing clones can never corrupt or delete a live
+	// repository at targetDir.
+	stageDir, err := os.MkdirTemp(parentDir, ".cadence-clone-*")
 	if err != nil {
-		msg := string(out)
-		if cred != nil && cred.Password != "" {
-			msg = strings.ReplaceAll(msg, cred.Password, "***")
-		}
-		return fmt.Errorf("vcs: git clone failed: %s", strings.TrimSpace(msg))
+		return fmt.Errorf("vcs: create staging directory: %w", err)
 	}
+	cleanupStage := true
+	defer func() {
+		if cleanupStage {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+
+	out, err := runGitNetwork(ctx, "", repoURL, cred, "clone", "--quiet", "--", repoURL, stageDir)
+	if err != nil {
+		if out == "" {
+			return fmt.Errorf("vcs: git clone failed: %w", err)
+		}
+		return fmt.Errorf("vcs: git clone failed: %s", out)
+	}
+
+	if err := os.Rename(stageDir, targetDir); err != nil {
+		return fmt.Errorf("vcs: finalize clone at %s: %w", targetDir, err)
+	}
+	cleanupStage = false
 	return nil
+}
+
+// SyncResult describes the state of a repository after syncing with origin.
+type SyncResult struct {
+	Branch        string `json:"branch"`
+	HeadSHA       string `json:"head_sha"`
+	FastForwarded bool   `json:"fast_forwarded"`
+	SyncedAt      string `json:"synced_at"`
+}
+
+// FetchOrigin fetches pruned refs from origin using fail-closed host
+// allowlisting and host-scoped HTTPS auth. If the local checkout is clean and
+// on targetBranch (or the active branch), it fast-forwards without ever
+// rewriting history or mutating dirty files.
+func FetchOrigin(ctx context.Context, repoDir, repoURL, targetBranch string, cred *Credential, allowedHosts []string) (SyncResult, error) {
+	repoDir = strings.TrimSpace(repoDir)
+	repoURL = strings.TrimSpace(repoURL)
+	if repoDir == "" || repoURL == "" {
+		return SyncResult{}, errors.New("vcs: repoDir and repoURL are required")
+	}
+	host, err := ValidateCloneURL(repoURL)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	if !hostallow.Contains(allowedHosts, host) {
+		return SyncResult{}, fmt.Errorf("vcs: refusing to fetch %s: host %q is not in project's allowed hosts", repoURL, host)
+	}
+
+	if out, err := runGitNetwork(ctx, repoDir, repoURL, cred, "fetch", "--prune", "--", repoURL, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+		if out == "" {
+			return SyncResult{}, fmt.Errorf("vcs: git fetch failed: %w", err)
+		}
+		return SyncResult{}, fmt.Errorf("vcs: git fetch failed: %s", out)
+	}
+
+	branch, branchErr := CurrentBranch(ctx, repoDir)
+	beforeSHA, _ := HeadSHA(ctx, repoDir)
+	fastForwarded := false
+
+	if branchErr == nil && branch != "" && (targetBranch == "" || branch == targetBranch) {
+		dirty, dirtyErr := HasTrackedChanges(ctx, repoDir)
+		if dirtyErr == nil && !dirty {
+			remoteRef := "refs/remotes/origin/" + branch
+			if _, refErr := RunGit(ctx, repoDir, "rev-parse", "--verify", remoteRef); refErr == nil {
+				if _, ffErr := RunGit(ctx, repoDir, "merge", "--ff-only", remoteRef); ffErr == nil {
+					if afterSHA, shaErr := HeadSHA(ctx, repoDir); shaErr == nil && afterSHA != beforeSHA {
+						fastForwarded = true
+						beforeSHA = afterSHA
+					}
+				}
+			}
+		}
+	}
+
+	if afterSHA, shaErr := HeadSHA(ctx, repoDir); shaErr == nil {
+		beforeSHA = afterSHA
+	}
+	return SyncResult{
+		Branch:        branch,
+		HeadSHA:       beforeSHA,
+		FastForwarded: fastForwarded,
+		SyncedAt:      time.Now().UTC().Format(time.RFC3339),
+	}, nil
 }
 
 // IntegrationWorktreePath returns the dedicated managed integration worktree

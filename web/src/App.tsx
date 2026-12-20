@@ -480,6 +480,8 @@ export function App() {
 
       {showCreateProject && (
         <CreateProjectModal
+          reposDir={meQuery.data?.repos_dir}
+          managedReposOnly={meQuery.data?.managed_repos_only}
           onCreated={(k) => setSelectedProjectKey(k)}
           onClose={() => setShowCreateProject(false)}
         />

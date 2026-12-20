@@ -7,6 +7,7 @@ import {
   FolderGit2,
   GitMerge,
   Plus,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -447,6 +448,25 @@ export function SettingsView({ project, onDeleted }: { project: Project; onDelet
     },
   })
 
+  const syncMut = useMutation({
+    mutationFn: () => api.syncProjectRepo(project.key),
+    onSuccess: (res) => {
+      setErrMsg('')
+      const shortSHA = res.head_sha ? res.head_sha.slice(0, 7) : ''
+      const suffix = res.fast_forwarded
+        ? `Fast-forwarded ${res.branch || 'HEAD'} to ${shortSHA}.`
+        : `Fetched origin (${res.branch || 'HEAD'} at ${shortSHA}).`
+      setSavedMsg(`Repository synced. ${suffix}`)
+      void qc.invalidateQueries({ queryKey: ['worktrees', project.key] })
+      void qc.invalidateQueries({ queryKey: ['audit', project.key] })
+      setTimeout(() => setSavedMsg(''), 4000)
+    },
+    onError: (err: Error) => {
+      setSavedMsg('')
+      setErrMsg(err.message)
+    },
+  })
+
   return (
     <div className="p-6 max-w-4xl space-y-5 overflow-y-auto h-full">
       <div>
@@ -598,6 +618,25 @@ export function SettingsView({ project, onDeleted }: { project: Project; onDelet
           <Field label="Allowed HTTPS Hosts (comma-separated, fail-closed)">
             <input value={allowedHosts} onChange={(e) => setAllowedHosts(e.target.value)} placeholder="https://github.com" className="w-full font-mono px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" />
           </Field>
+          {project.root_dir && (
+            <div className="flex items-center justify-between gap-3 p-3 rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)]">
+              <div className="min-w-0">
+                <div className="text-[11px] font-bold text-[var(--text-muted)]">Local Checkout Directory</div>
+                <div className="font-mono text-[11px] text-[var(--text-primary)] truncate">{project.root_dir}</div>
+              </div>
+              {project.repo_url && (
+                <button
+                  type="button"
+                  disabled={syncMut.isPending}
+                  onClick={() => syncMut.mutate()}
+                  className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] hover:border-[var(--brand)] hover:text-[var(--brand)] font-semibold disabled:opacity-40"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncMut.isPending ? 'animate-spin' : ''}`} />
+                  {syncMut.isPending ? 'Syncing...' : 'Sync from Remote'}
+                </button>
+              )}
+            </div>
+          )}
           <button
             onClick={() =>
               saveMut.mutate({

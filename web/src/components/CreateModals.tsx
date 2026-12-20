@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Search, X } from 'lucide-react'
+import { FolderGit2, GitBranch, Loader2, Lock, Search, X } from 'lucide-react'
 import { api } from '../api'
 import type { Agent, Discipline, Epic, Issue, IssueStatus, IssueType, Priority } from '../types'
 import { IssueTypeIcon, StatusLozenge } from './Badges'
@@ -192,28 +192,75 @@ export function CreateIssueModal({
   )
 }
 
+function inferRepoName(repoURL: string): string {
+  const trimmed = repoURL.trim()
+  try {
+    const u = new URL(trimmed)
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return ''
+    const parts = u.pathname.split('/').filter(Boolean)
+    if (parts.length === 0) return ''
+    const seg = parts[parts.length - 1].replace(/\.git$/i, '')
+    return seg.replace(/[^a-zA-Z0-9._-]/g, '')
+  } catch {
+    return ''
+  }
+}
+
+function suggestProjectKey(source: string): string {
+  const letters = source.replace(/[^a-zA-Z0-9]/g, '').toUpperCase()
+  const match = letters.match(/[A-Z][A-Z0-9]*/)
+  return (match ? match[0] : letters).slice(0, 6)
+}
+
 export function CreateProjectModal({
+  reposDir,
+  managedReposOnly,
   onCreated,
   onClose,
 }: {
+  reposDir?: string
+  managedReposOnly?: boolean
   onCreated: (key: string) => void
   onClose: () => void
 }) {
   const qc = useQueryClient()
+  const [sourceMode, setSourceMode] = useState<'local' | 'clone'>('local')
   const [name, setName] = useState('')
+  const [nameTouched, setNameTouched] = useState(false)
   const [key, setKey] = useState('')
+  const [keyTouched, setKeyTouched] = useState(false)
   const [rootDir, setRootDir] = useState('')
+  const [repoURL, setRepoURL] = useState('')
+  const [gitUsername, setGitUsername] = useState('')
+  const [gitToken, setGitToken] = useState('')
   const [seedAgents, setSeedAgents] = useState(true)
   const [errMsg, setErrMsg] = useState('')
 
+  const effectiveKey = key || suggestProjectKey(name)
+  const managedPreview = reposDir
+    ? `${reposDir.replace(/\/+$/, '')}/${(effectiveKey || 'project').toLowerCase()}`
+    : `<data-dir>/repos/${(effectiveKey || 'project').toLowerCase()}`
+
   const mut = useMutation({
-    mutationFn: () =>
-      api.createProject({
-        name,
-        key: key || name.replace(/[^a-zA-Z0-9]/g, '').slice(0, 4).toUpperCase(),
-        root_dir: rootDir,
+    mutationFn: () => {
+      const payload: Record<string, unknown> = {
+        name: name.trim(),
+        key: effectiveKey,
         seed_starter_agents: seedAgents,
-      }),
+      }
+      if (sourceMode === 'clone') {
+        payload.clone_repo = true
+        payload.repo_url = repoURL.trim()
+        if (!managedReposOnly && rootDir.trim()) {
+          payload.root_dir = rootDir.trim()
+        }
+        if (gitUsername.trim()) payload.git_username = gitUsername.trim()
+        if (gitToken.trim()) payload.git_token = gitToken.trim()
+      } else {
+        payload.root_dir = rootDir.trim()
+      }
+      return api.createProject(payload)
+    },
     onSuccess: (proj) => {
       void qc.invalidateQueries({ queryKey: ['projects'] })
       onCreated(proj.key)
@@ -222,65 +269,263 @@ export function CreateProjectModal({
     onError: (err: Error) => setErrMsg(err.message),
   })
 
+  const canSubmit =
+    Boolean(name.trim()) &&
+    Boolean(effectiveKey.trim()) &&
+    (sourceMode === 'local' || Boolean(repoURL.trim())) &&
+    !mut.isPending
+
   return (
-    <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={onClose}>
+    <div
+      className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+      onClick={() => {
+        if (!mut.isPending) onClose()
+      }}
+    >
       <form
         onClick={(e) => e.stopPropagation()}
         onSubmit={(e) => {
           e.preventDefault()
-          if (name.trim()) mut.mutate()
+          if (canSubmit) {
+            setErrMsg('')
+            mut.mutate()
+          }
         }}
-        className="w-full max-w-md rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] shadow-2xl overflow-hidden text-xs"
+        className="w-full max-w-lg rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] shadow-2xl overflow-hidden text-xs"
       >
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
-          <h2 className="text-sm font-bold">Create Project</h2>
-          <button type="button" onClick={onClose}><X className="w-4 h-4" /></button>
+          <h2 className="text-sm font-bold text-[var(--text-primary)]">Create Project</h2>
+          <button
+            type="button"
+            disabled={mut.isPending}
+            onClick={onClose}
+            className="text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-40"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
-        <div className="p-5 space-y-3.5">
-          {errMsg && <div className="p-2 rounded bg-red-50 text-red-700">{errMsg}</div>}
+
+        <div className="p-5 space-y-3.5 max-h-[75vh] overflow-y-auto">
+          {errMsg && (
+            <div className="p-2.5 rounded border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300">
+              {errMsg}
+            </div>
+          )}
+
+          {/* Repository Source Mode Selector */}
           <div>
-            <label className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">Project Name *</label>
-            <input
-              autoFocus
-              required
-              value={name}
-              onChange={(e) => {
-                setName(e.target.value)
-                if (!key) setKey(e.target.value.replace(/[^a-zA-Z0-9]/g, '').slice(0, 4).toUpperCase())
-              }}
-              placeholder="e.g., Core Platform"
-              className="w-full px-3 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)]"
-            />
+            <label className="block text-[11px] font-bold text-[var(--text-muted)] mb-1.5">Repository Source</label>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={mut.isPending}
+                onClick={() => {
+                  setSourceMode('local')
+                  setErrMsg('')
+                }}
+                className={`flex items-center justify-center gap-2 px-3 py-2 rounded border text-xs font-semibold transition ${
+                  sourceMode === 'local'
+                    ? 'border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
+                }`}
+              >
+                <FolderGit2 className="w-3.5 h-3.5" />
+                Local Directory
+              </button>
+              <button
+                type="button"
+                disabled={mut.isPending}
+                onClick={() => {
+                  setSourceMode('clone')
+                  setErrMsg('')
+                }}
+                className={`flex items-center justify-center gap-2 px-3 py-2 rounded border text-xs font-semibold transition ${
+                  sourceMode === 'clone'
+                    ? 'border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
+                }`}
+              >
+                <GitBranch className="w-3.5 h-3.5" />
+                Clone Remote Repo
+              </button>
+            </div>
           </div>
-          <div>
-            <label className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">Jira Project Key *</label>
-            <input
-              required
-              value={key}
-              onChange={(e) => setKey(e.target.value.toUpperCase())}
-              placeholder="CORE"
-              maxLength={10}
-              className="w-36 font-mono font-bold uppercase px-3 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)]"
-            />
+
+          {sourceMode === 'clone' && (
+            <div>
+              <label htmlFor="create-proj-repo-url" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+                Remote Git URL (HTTPS) *
+              </label>
+              <input
+                id="create-proj-repo-url"
+                autoFocus
+                required
+                disabled={mut.isPending}
+                value={repoURL}
+                onChange={(e) => {
+                  const val = e.target.value
+                  setRepoURL(val)
+                  const inferred = inferRepoName(val)
+                  if (!nameTouched) setName(inferred)
+                  if (!keyTouched) setKey(inferred ? suggestProjectKey(inferred) : '')
+                }}
+                placeholder="https://github.com/org/repo.git"
+                className="w-full font-mono px-3 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] focus:border-[var(--brand)] focus:outline-none"
+              />
+            </div>
+          )}
+
+          <div className="grid grid-cols-3 gap-3">
+            <div className="col-span-2">
+              <label htmlFor="create-proj-name" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+                Project Name *
+              </label>
+              <input
+                id="create-proj-name"
+                autoFocus={sourceMode === 'local'}
+                required
+                disabled={mut.isPending}
+                value={name}
+                onChange={(e) => {
+                  setNameTouched(true)
+                  setName(e.target.value)
+                  if (!keyTouched) setKey(suggestProjectKey(e.target.value))
+                }}
+                placeholder="e.g., Core Platform"
+                className="w-full px-3 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] focus:border-[var(--brand)] focus:outline-none"
+              />
+            </div>
+            <div>
+              <label htmlFor="create-proj-key" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+                Project Key *
+              </label>
+              <input
+                id="create-proj-key"
+                required
+                disabled={mut.isPending}
+                value={key}
+                onChange={(e) => {
+                  setKeyTouched(true)
+                  setKey(e.target.value.toUpperCase())
+                }}
+                placeholder="CORE"
+                maxLength={10}
+                className="w-full font-mono font-bold uppercase px-3 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] focus:border-[var(--brand)] focus:outline-none"
+              />
+            </div>
           </div>
-          <div>
-            <label className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">Local Git Repo Path (optional)</label>
-            <input
-              value={rootDir}
-              onChange={(e) => setRootDir(e.target.value)}
-              placeholder="/home/user/code/my-app"
-              className="w-full font-mono px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
-            />
-          </div>
+
+          {sourceMode === 'local' ? (
+            <div>
+              <label htmlFor="create-proj-root-dir" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+                Local Git Repo Path (optional)
+              </label>
+              <input
+                id="create-proj-root-dir"
+                disabled={mut.isPending}
+                value={rootDir}
+                onChange={(e) => setRootDir(e.target.value)}
+                placeholder="/home/user/code/my-app"
+                className="w-full font-mono px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] focus:border-[var(--brand)] focus:outline-none"
+              />
+            </div>
+          ) : (
+            <>
+              <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3 space-y-2.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-secondary)]">
+                  <Lock className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                  <span>Private Repository Credentials (optional)</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label htmlFor="create-proj-git-user" className="block text-[10px] font-bold text-[var(--text-muted)] mb-1">
+                      HTTPS Username
+                    </label>
+                    <input
+                      id="create-proj-git-user"
+                      disabled={mut.isPending}
+                      value={gitUsername}
+                      onChange={(e) => setGitUsername(e.target.value)}
+                      placeholder="x-access-token"
+                      className="w-full px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="create-proj-git-token" className="block text-[10px] font-bold text-[var(--text-muted)] mb-1">
+                      Personal Access Token
+                    </label>
+                    <input
+                      id="create-proj-git-token"
+                      type="password"
+                      disabled={mut.isPending}
+                      value={gitToken}
+                      onChange={(e) => setGitToken(e.target.value)}
+                      placeholder="ghp_..."
+                      className="w-full px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
+                    />
+                  </div>
+                </div>
+                <p className="text-[10px] text-[var(--text-muted)]">
+                  Encrypted at rest with AES-256-GCM and strictly pinned to the repository&apos;s HTTPS host allowlist.
+                </p>
+              </div>
+
+              <div>
+                <label htmlFor="create-proj-clone-dir" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+                  Clone Destination {managedReposOnly ? '(Managed by server)' : '(optional — defaults to managed path)'}
+                </label>
+                {managedReposOnly ? (
+                  <div className="px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] font-mono text-[11px] text-[var(--text-secondary)] truncate">
+                    {managedPreview}
+                  </div>
+                ) : (
+                  <input
+                    id="create-proj-clone-dir"
+                    disabled={mut.isPending}
+                    value={rootDir}
+                    onChange={(e) => setRootDir(e.target.value)}
+                    placeholder={managedPreview}
+                    className="w-full font-mono px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] focus:border-[var(--brand)] focus:outline-none"
+                  />
+                )}
+              </div>
+            </>
+          )}
+
           <label className="flex items-center gap-2 pt-1 cursor-pointer">
-            <input type="checkbox" checked={seedAgents} onChange={(e) => setSeedAgents(e.target.checked)} className="accent-[var(--brand)]" />
+            <input
+              type="checkbox"
+              disabled={mut.isPending}
+              checked={seedAgents}
+              onChange={(e) => setSeedAgents(e.target.checked)}
+              className="accent-[var(--brand)]"
+            />
             <span>Seed starter AI engineering team (Architect, Backend, Frontend, QA, DevOps, Security)</span>
           </label>
         </div>
+
         <div className="flex justify-end gap-2 px-5 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
-          <button type="button" onClick={onClose} className="px-3 py-1.5 rounded hover:bg-[var(--bg-subtle)]">Cancel</button>
-          <button type="submit" disabled={!name.trim() || mut.isPending} className="px-4 py-1.5 rounded bg-[var(--brand)] text-white font-semibold">
-            Create Project
+          <button
+            type="button"
+            disabled={mut.isPending}
+            onClick={onClose}
+            className="px-3 py-1.5 rounded hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={!canSubmit}
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded bg-[var(--brand)] text-white font-semibold hover:bg-[var(--brand-hover)] disabled:opacity-40"
+          >
+            {mut.isPending && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            {mut.isPending
+              ? sourceMode === 'clone'
+                ? 'Cloning Repository...'
+                : 'Creating...'
+              : sourceMode === 'clone'
+                ? 'Clone & Create Project'
+                : 'Create Project'}
           </button>
         </div>
       </form>

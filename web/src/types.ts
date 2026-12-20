@@ -60,6 +60,13 @@ export interface Project {
   updated_at: string
 }
 
+export interface SyncResult {
+  branch: string
+  head_sha: string
+  fast_forwarded: boolean
+  synced_at: string
+}
+
 export interface Epic {
   id: string
   project_id: string

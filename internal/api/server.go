@@ -123,6 +123,7 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	apiMux.HandleFunc("GET /api/projects/{key}/dag", s.handleGetDAG)
 	apiMux.HandleFunc("GET /api/projects/{key}/worktrees", s.handleListWorktrees)
 	apiMux.HandleFunc("GET /api/projects/{key}/audit", s.handleListAudit)
+	apiMux.HandleFunc("POST /api/projects/{key}/repo/sync", s.handleSyncProjectRepo)
 
 	apiMux.HandleFunc("GET /api/projects/{key}/epics", s.handleListEpics)
 	apiMux.HandleFunc("POST /api/projects/{key}/epics", s.handleCreateEpic)
@@ -212,7 +213,12 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.AuthMode == AuthLocal {
-		writeJSON(w, http.StatusOK, map[string]any{"auth_mode": AuthLocal, "user": s.localUser})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"auth_mode":          AuthLocal,
+			"user":               s.localUser,
+			"repos_dir":          s.svc.ReposDir(),
+			"managed_repos_only": s.svc.ManagedReposOnly(),
+		})
 		return
 	}
 	c, err := r.Cookie(sessionCookieName)
@@ -225,7 +231,12 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid or expired session")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"auth_mode": AuthTeam, "user": u})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"auth_mode":          AuthTeam,
+		"user":               u,
+		"repos_dir":          s.svc.ReposDir(),
+		"managed_repos_only": s.svc.ManagedReposOnly(),
+	})
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -337,6 +348,19 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, proj)
+}
+
+func (s *Server) handleSyncProjectRepo(w http.ResponseWriter, r *http.Request) {
+	actor := "local"
+	if u, ok := r.Context().Value(userCtxKey).(store.User); ok && u.Username != "" {
+		actor = u.Username
+	}
+	res, err := s.svc.SyncProjectRepo(r.Context(), r.PathValue("key"), actor)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
@@ -1280,6 +1304,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, service.ErrValidation), errors.Is(err, service.ErrCrossProject):
 		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, service.ErrGitOperation):
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
 	case errors.Is(err, service.ErrUnauthorized):
 		writeError(w, http.StatusUnauthorized, err.Error())
 	case errors.Is(err, service.ErrForbidden):
