@@ -30,6 +30,7 @@ import type {
 } from '../types'
 import { AgentAvatar, IssueTypeIcon, MergeBadge, StatusLozenge } from './Badges'
 import { InteractiveDiffViewer, LivePreviewPane } from './DiffAndPreview'
+import { MarkdownBody } from './Markdown'
 
 interface IssueDetailModalProps {
   projectKey: string
@@ -59,6 +60,7 @@ export function IssueDetailModal({
   const [editingDesc, setEditingDesc] = useState(false)
   const [descDraft, setDescDraft] = useState('')
   const [newAC, setNewAC] = useState('')
+  const [newSubtaskTitle, setNewSubtaskTitle] = useState('')
   const [commentBody, setCommentBody] = useState('')
   const [showMentionMenu, setShowMentionMenu] = useState(false)
   const [linkTargetId, setLinkTargetId] = useState('')
@@ -142,6 +144,23 @@ export function IssueDetailModal({
     },
   })
 
+  const createSubtaskMut = useMutation({
+    mutationFn: (title: string) =>
+      api.createIssue(projectKey, {
+        parent_issue_id: detailQuery.data?.issue.id,
+        epic_id: detailQuery.data?.issue.epic_id || '',
+        issue_type: 'subtask',
+        title,
+        status: 'todo',
+        ready: true,
+      }),
+    onSuccess: () => {
+      setNewSubtaskTitle('')
+      invalidate()
+    },
+    onError: (err: Error) => setErrorMsg(err.message),
+  })
+
   if (detailQuery.isLoading || !detailQuery.data) {
     return (
       <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" onClick={onClose}>
@@ -157,6 +176,7 @@ export function IssueDetailModal({
 
   const { issue, comments, history, runs, blocked_by, blocks } = detailQuery.data
   const issueById = new Map(allIssues.map((i) => [i.id, i]))
+  const subtasks = allIssues.filter((i) => i.parent_issue_id === issue.id)
   const epic = epics.find((e) => e.id === issue.epic_id)
   const assignedAgent = agents.find((a) => a.id === issue.assigned_agent_id)
   const budgetPct = issue.budget_usd > 0 ? Math.min(100, Math.round((issue.cost_usd / issue.budget_usd) * 100)) : 0
@@ -362,9 +382,11 @@ export function IssueDetailModal({
                     setDescDraft(issue.description)
                     setEditingDesc(true)
                   }}
-                  className="min-h-[60px] p-3 -mx-3 rounded hover:bg-[var(--bg-subtle)]/70 cursor-text text-sm text-[var(--text-secondary)] whitespace-pre-wrap transition"
+                  className="min-h-[60px] p-3 -mx-3 rounded hover:bg-[var(--bg-subtle)]/70 cursor-text text-sm transition"
                 >
-                  {issue.description || (
+                  {issue.description ? (
+                    <MarkdownBody text={issue.description} />
+                  ) : (
                     <span className="text-[var(--text-muted)] italic">Add a description or technical specification...</span>
                   )}
                 </div>
@@ -402,6 +424,9 @@ export function IssueDetailModal({
               </div>
               <form onSubmit={handleAddAC} className="flex items-center gap-2">
                 <input
+                  id="new-ac-input"
+                  name="new_ac"
+                  aria-label="Add acceptance criterion"
                   value={newAC}
                   onChange={(e) => setNewAC(e.target.value)}
                   placeholder="Add acceptance criterion..."
@@ -413,6 +438,55 @@ export function IssueDetailModal({
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-semibold border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
                 >
                   <Plus className="w-3.5 h-3.5" /> Add
+                </button>
+              </form>
+            </div>
+
+            {/* Child Issues / Subtasks */}
+            <div>
+              <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)] mb-2">
+                Subtasks ({subtasks.filter((s) => s.status === 'done').length}/{subtasks.length})
+              </h3>
+              {subtasks.length > 0 && (
+                <div className="space-y-1.5 mb-2">
+                  {subtasks.map((st) => (
+                    <div
+                      key={st.id}
+                      onClick={() => onSelectIssue(st.key)}
+                      className="flex items-center justify-between px-3 py-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-[var(--brand)]/60 cursor-pointer text-xs"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <IssueTypeIcon type={st.issue_type} />
+                        <span className="font-mono font-semibold text-[var(--text-muted)]">{st.key}</span>
+                        <span className="text-[var(--text-primary)] truncate">{st.title}</span>
+                      </div>
+                      <StatusLozenge status={st.status} />
+                    </div>
+                  ))}
+                </div>
+              )}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  if (newSubtaskTitle.trim()) createSubtaskMut.mutate(newSubtaskTitle.trim())
+                }}
+                className="flex items-center gap-2"
+              >
+                <input
+                  id="new-subtask-input"
+                  name="new_subtask"
+                  aria-label="Add child subtask"
+                  value={newSubtaskTitle}
+                  onChange={(e) => setNewSubtaskTitle(e.target.value)}
+                  placeholder="Add child subtask..."
+                  className="flex-1 text-xs px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] focus:bg-[var(--bg-canvas)] focus:outline-none focus:border-[var(--brand)]"
+                />
+                <button
+                  type="submit"
+                  disabled={!newSubtaskTitle.trim() || createSubtaskMut.isPending}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-semibold border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add Subtask
                 </button>
               </form>
             </div>
@@ -616,7 +690,9 @@ export function IssueDetailModal({
                             {new Date(c.created_at).toLocaleString()}
                           </span>
                         </div>
-                        <p className="text-[var(--text-secondary)] whitespace-pre-wrap leading-relaxed">{c.body}</p>
+                        <div className="text-xs">
+                          <MarkdownBody text={c.body} />
+                        </div>
                       </div>
                     ))}
                   </div>

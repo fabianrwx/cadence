@@ -377,9 +377,18 @@ export function AgentsView({ projectKey, agents }: { projectKey: string; agents:
 
 // --- 4. Tabbed Enterprise Project Settings ---
 
-export function SettingsView({ project }: { project: Project }) {
+export function SettingsView({ project, onDeleted }: { project: Project; onDeleted?: () => void }) {
   const qc = useQueryClient()
   const [tab, setTab] = useState<'general' | 'workflow' | 'git' | 'mcp' | 'audit'>('general')
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState('')
+  const deleteProjectMut = useMutation({
+    mutationFn: () => api.deleteProject(project.key),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['projects'] })
+      onDeleted?.()
+    },
+    onError: (err: Error) => setErrMsg(err.message),
+  })
   const [mcpTokenInfo, setMcpTokenInfo] = useState<{
     token: string
     endpoint: string
@@ -473,25 +482,52 @@ export function SettingsView({ project }: { project: Project }) {
       {errMsg && <div className="p-2.5 rounded bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300 text-xs">{errMsg}</div>}
 
       {tab === 'general' && (
-        <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] p-5 space-y-4 text-xs">
-          <Field label="Project Name">
-            <input value={name} onChange={(e) => setName(e.target.value)} className="w-full px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" />
-          </Field>
-          <Field label="Description">
-            <textarea rows={3} value={desc} onChange={(e) => setDesc(e.target.value)} className="w-full px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" />
-          </Field>
-          <Field label="Local Repository Root Directory">
-            <input value={rootDir} onChange={(e) => setRootDir(e.target.value)} placeholder="/path/to/repo" className="w-full font-mono px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" />
-          </Field>
-          <Field label="Default Integration Branch">
-            <input value={defaultBranch} onChange={(e) => setDefaultBranch(e.target.value)} className="w-48 font-mono px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" />
-          </Field>
-          <button
-            onClick={() => saveMut.mutate({ name, description: desc, root_dir: rootDir, default_branch: defaultBranch })}
-            className="px-4 py-2 rounded bg-[var(--brand)] text-white font-semibold hover:bg-[var(--brand-hover)]"
-          >
-            Save General Settings
-          </button>
+        <div className="space-y-5">
+          <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] p-5 space-y-4 text-xs">
+            <Field label="Project Name" htmlFor="proj-name">
+              <input id="proj-name" name="name" value={name} onChange={(e) => setName(e.target.value)} className="w-full px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" />
+            </Field>
+            <Field label="Description" htmlFor="proj-desc">
+              <textarea id="proj-desc" name="description" rows={3} value={desc} onChange={(e) => setDesc(e.target.value)} className="w-full px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" />
+            </Field>
+            <Field label="Local Repository Root Directory" htmlFor="proj-root-dir">
+              <input id="proj-root-dir" name="root_dir" value={rootDir} onChange={(e) => setRootDir(e.target.value)} placeholder="/path/to/repo" className="w-full font-mono px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" />
+            </Field>
+            <Field label="Default Integration Branch" htmlFor="proj-branch">
+              <input id="proj-branch" name="default_branch" value={defaultBranch} onChange={(e) => setDefaultBranch(e.target.value)} className="w-48 font-mono px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" />
+            </Field>
+            <button
+              onClick={() => saveMut.mutate({ name, description: desc, root_dir: rootDir, default_branch: defaultBranch })}
+              className="px-4 py-2 rounded bg-[var(--brand)] text-white font-semibold hover:bg-[var(--brand-hover)]"
+            >
+              Save General Settings
+            </button>
+          </div>
+
+          <div className="rounded-md border border-red-300 dark:border-red-900 bg-red-50/40 dark:bg-red-950/20 p-5 space-y-3 text-xs">
+            <div className="text-sm font-bold text-red-700 dark:text-red-400">Danger Zone — Delete Project</div>
+            <p className="text-[var(--text-secondary)]">
+              Permanently deletes project <strong>{project.key}</strong>, all epics, issues, runs, and comments from Cadence (your local Git repository on disk is never deleted). Type <code className="font-mono font-bold">{project.key}</code> to confirm.
+            </p>
+            <div className="flex items-center gap-2">
+              <input
+                id="confirm-delete-project"
+                name="confirm_delete"
+                aria-label="Confirm project key to delete"
+                value={confirmDeleteKey}
+                onChange={(e) => setConfirmDeleteKey(e.target.value.toUpperCase())}
+                placeholder={project.key}
+                className="w-40 font-mono uppercase px-3 py-1.5 rounded border border-red-300 dark:border-red-800 bg-[var(--bg-canvas)]"
+              />
+              <button
+                disabled={confirmDeleteKey !== project.key || deleteProjectMut.isPending}
+                onClick={() => deleteProjectMut.mutate()}
+                className="px-3.5 py-1.5 rounded bg-red-600 text-white font-semibold hover:bg-red-700 disabled:opacity-40"
+              >
+                Delete {project.key}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -692,10 +728,12 @@ export function SettingsView({ project }: { project: Project }) {
   )
 }
 
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
+function Field({ label, htmlFor, children }: { label: string; htmlFor?: string; children: React.ReactNode }) {
   return (
     <div className="space-y-1">
-      <label className="block text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">{label}</label>
+      <label htmlFor={htmlFor} className="block text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+        {label}
+      </label>
       {children}
     </div>
   )

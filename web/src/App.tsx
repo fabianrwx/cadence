@@ -5,10 +5,12 @@ import {
   Bot,
   ChevronLeft,
   ChevronRight,
+  FileText,
   GitMerge,
   Inbox,
   KanbanSquare,
   ListTodo,
+  LogOut,
   Moon,
   Network,
   Plus,
@@ -19,6 +21,7 @@ import {
   WifiOff,
 } from 'lucide-react'
 import { api, useProjectEvents } from './api'
+import { AllIssuesView } from './components/AllIssuesView'
 import { BacklogView } from './components/BacklogView'
 import { BoardView } from './components/BoardView'
 import { CommandPalette, CreateIssueModal, CreateProjectModal } from './components/CreateModals'
@@ -28,7 +31,7 @@ import { IssueDetailModal } from './components/IssueDetailModal'
 import { AgentsView, DeliveryView, InboxView, SettingsView } from './components/SecondaryViews'
 import type { Issue, IssueStatus } from './types'
 
-type NavView = 'board' | 'backlog' | 'epics' | 'inbox' | 'delivery' | 'agents' | 'insights' | 'settings'
+type NavView = 'board' | 'backlog' | 'issues' | 'epics' | 'inbox' | 'delivery' | 'agents' | 'insights' | 'settings'
 
 export function App() {
   const qc = useQueryClient()
@@ -97,6 +100,10 @@ export function App() {
       void qc.invalidateQueries({ queryKey: ['issues', activeKey] })
       void qc.invalidateQueries({ queryKey: ['active-runs', activeKey] })
     },
+  })
+  const logoutMut = useMutation({
+    mutationFn: api.logout,
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['me'] }),
   })
 
   const updateIssueMut = useMutation({
@@ -230,12 +237,24 @@ export function App() {
           </button>
 
           {meQuery.data?.user && (
-            <span
-              title={`${meQuery.data.user.display_name} (${meQuery.data.auth_mode} mode)`}
-              className="w-7 h-7 rounded-full bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900 inline-flex items-center justify-center text-[11px] font-bold"
-            >
-              {meQuery.data.user.avatar_initials}
-            </span>
+            <div className="flex items-center gap-1.5">
+              <span
+                title={`${meQuery.data.user.display_name} (${meQuery.data.auth_mode} mode)`}
+                className="w-7 h-7 rounded-full bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900 inline-flex items-center justify-center text-[11px] font-bold"
+              >
+                {meQuery.data.user.avatar_initials}
+              </span>
+              {meQuery.data.auth_mode === 'team' && (
+                <button
+                  onClick={() => logoutMut.mutate()}
+                  title="Sign out"
+                  aria-label="Sign out"
+                  className="p-1.5 rounded hover:bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:text-red-600"
+                >
+                  <LogOut className="w-4 h-4" />
+                </button>
+              )}
+            </div>
           )}
         </div>
       </header>
@@ -282,6 +301,13 @@ export function App() {
                   active={view === 'backlog'}
                   open={sidebarOpen}
                   onClick={() => setView('backlog')}
+                />
+                <NavItem
+                  icon={FileText}
+                  label="All Issues"
+                  active={view === 'issues'}
+                  open={sidebarOpen}
+                  onClick={() => setView('issues')}
                 />
                 <NavItem
                   icon={Network}
@@ -385,6 +411,14 @@ export function App() {
               onUpdateIssue={(k, patch) => updateIssueMut.mutate({ key: k, patch })}
               onInlineCreate={(title, status, epicId) => quickCreateMut.mutate({ title, status, epicId })}
             />
+          ) : view === 'issues' ? (
+            <AllIssuesView
+              issues={issues}
+              epics={epics}
+              agents={agents}
+              onSelectIssue={(k) => setSelectedIssueKey(k)}
+              onUpdateIssue={(k, patch) => updateIssueMut.mutate({ key: k, patch })}
+            />
           ) : view === 'epics' ? (
             <EpicsDagView
               projectKey={activeProject.key}
@@ -409,7 +443,14 @@ export function App() {
           ) : view === 'insights' ? (
             <InsightsView projectKey={activeProject.key} />
           ) : (
-            <SettingsView key={activeProject.id} project={activeProject} />
+            <SettingsView
+              key={activeProject.id}
+              project={activeProject}
+              onDeleted={() => {
+                setSelectedProjectKey('')
+                setView('board')
+              }}
+            />
           )}
         </main>
       </div>
