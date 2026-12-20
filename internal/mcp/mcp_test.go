@@ -1,0 +1,152 @@
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/fabianrwx/cadence/internal/domain"
+	"github.com/fabianrwx/cadence/internal/events"
+	"github.com/fabianrwx/cadence/internal/secret"
+	"github.com/fabianrwx/cadence/internal/service"
+	"github.com/fabianrwx/cadence/internal/store"
+	"github.com/fabianrwx/cadence/internal/vcs"
+)
+
+func TestMCPAuthLifecycleGuardsAndConfigReconcile(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// Create real git repo to exercise non-empty handoff guard via MCP!
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vcs.RunGit(ctx, repoDir, "init", "-b", "main"); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("init\n"), 0o644)
+	_, _ = vcs.RunGit(ctx, repoDir, "add", ".")
+	_, _ = vcs.RunGit(ctx, repoDir, "commit", "-m", "initial")
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "cadence.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	key, _ := secret.DeriveKey("mcp-test")
+	svc := service.New(st, events.NewBus(), key)
+	u, _ := svc.EnsureLocalUser(ctx)
+
+	proj, err := svc.CreateProject(ctx, service.CreateProjectInput{
+		Key:               "MCP",
+		Name:              "MCP Test",
+		RootDir:           repoDir,
+		AutonomyMode:      domain.AutonomyRiskGated,
+		SeedStarterAgents: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := svc.RotateProjectAPIToken(ctx, proj.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	iss, err := svc.CreateIssue(ctx, proj.Key, u.ID, service.CreateIssueInput{
+		Title:  "Test MCP workflow",
+		Status: domain.StatusTodo,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Create empty story branch matching issue.
+	_, _ = vcs.RunGit(ctx, repoDir, "branch", iss.BranchName, "main")
+
+	srv := NewServer(svc)
+
+	// 1. Missing/invalid token rejected with 401.
+	reqBad := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	recBad := httptest.NewRecorder()
+	srv.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", recBad.Code)
+	}
+
+	callTool := func(name string, args map[string]any) (string, bool) {
+		payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": name, "arguments": args},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("MCP %s failed: %d %s", name, rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Result struct {
+				Content []struct{ Text string } `json:"content"`
+				IsError bool                    `json:"isError"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp.Result.Content[0].Text, resp.Result.IsError
+	}
+
+	// 2. Developer claims issue.
+	if out, isErr := callTool("cadence_claim_issue", map[string]any{"issue_key": iss.Key, "agent_handle": "marcus-backend"}); isErr {
+		t.Fatalf("claim failed: %s", out)
+	}
+
+	// 3. Empty branch handoff MUST be rejected!
+	if out, isErr := callTool("cadence_submit_for_review", map[string]any{"issue_key": iss.Key, "agent_handle": "marcus-backend", "summary": "done"}); !isErr || !strings.Contains(out, "no commits") {
+		t.Fatalf("expected empty branch rejection, got isErr=%v out=%s", isErr, out)
+	}
+
+	// Commit real work on branch, then submit succeeds!
+	_, _ = vcs.RunGit(ctx, repoDir, "checkout", iss.BranchName)
+	_ = os.WriteFile(filepath.Join(repoDir, "feature.txt"), []byte("real work\n"), 0o644)
+	_, _ = vcs.RunGit(ctx, repoDir, "add", ".")
+	_, _ = vcs.RunGit(ctx, repoDir, "commit", "-m", "implement feature")
+	_, _ = vcs.RunGit(ctx, repoDir, "checkout", "main")
+
+	if out, isErr := callTool("cadence_submit_for_review", map[string]any{"issue_key": iss.Key, "agent_handle": "marcus-backend", "summary": "real commit"}); isErr {
+		t.Fatalf("submit after commit failed: %s", out)
+	}
+
+	// 4. Developer cannot self-approve!
+	if out, isErr := callTool("cadence_submit_qa_verdict", map[string]any{"issue_key": iss.Key, "reviewer_handle": "marcus-backend", "verdict": "PASS"}); !isErr {
+		t.Fatalf("expected developer self-approval rejection, got %s", out)
+	}
+
+	// 5. Independent QA reviewer PASS moves to approved + queued (NOT done — Approval != Completion!).
+	if out, isErr := callTool("cadence_submit_qa_verdict", map[string]any{"issue_key": iss.Key, "reviewer_handle": "sora-qa", "verdict": "PASS", "feedback": "Verified."}); isErr {
+		t.Fatalf("QA PASS failed: %s", out)
+	}
+	after, _ := st.GetIssue(ctx, proj.ID, iss.ID)
+	if after.Status != domain.StatusApproved || after.MergeState != domain.MergeQueued {
+		t.Fatalf("expected approved+queued (not done!), got status=%s merge_state=%s", after.Status, after.MergeState)
+	}
+
+	// 6. .mcp.json reconciler preserves foreign entries and writes 0600.
+	_ = os.WriteFile(filepath.Join(repoDir, ".mcp.json"), []byte(`{"customFlag":true,"mcpServers":{"postgres":{"command":"pg-mcp"}}}`), 0o600)
+	if err := ReconcileProjectMCPConfig(ctx, repoDir, "http://127.0.0.1:8080", tok); err != nil {
+		t.Fatalf("ReconcileProjectMCPConfig: %v", err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(repoDir, ".mcp.json"))
+	if !strings.Contains(string(raw), `"postgres"`) || !strings.Contains(string(raw), `"customFlag"`) || !strings.Contains(string(raw), `"cadence"`) {
+		t.Fatalf("expected foreign server and top-level key preserved: %s", raw)
+	}
+}

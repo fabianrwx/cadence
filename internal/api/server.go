@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fabianrwx/cadence/internal/mcp"
+	"github.com/fabianrwx/cadence/internal/runner"
 	"github.com/fabianrwx/cadence/internal/service"
 	"github.com/fabianrwx/cadence/internal/store"
 	"github.com/fabianrwx/cadence/internal/vcs"
@@ -19,9 +21,12 @@ import (
 
 const sessionCookieName = "cadence_session"
 
-// Server wires Cadence's HTTP API, SSE event stream, and embedded React SPA.
+// Server wires Cadence's HTTP API, SSE event stream, MCP server, runner
+// controls, and embedded React SPA.
 type Server struct {
 	svc        *service.Service
+	runs       *runner.Manager
+	mcpSrv     *mcp.Server
 	cfg        Config
 	localUser  store.User
 	spaFS      fs.FS
@@ -40,6 +45,8 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 
 	s := &Server{
 		svc:        svc,
+		runs:       runner.NewManager(svc.Store(), svc.Bus(), nil),
+		mcpSrv:     mcp.NewServer(svc),
 		cfg:        cfg,
 		spaFS:      spaFS,
 		loginLimit: newLoginLimiter(10, time.Minute),
@@ -59,6 +66,8 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	mux.HandleFunc("GET /api/auth/me", s.handleAuthMe)
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
+	// Token-authenticated MCP Streamable HTTP endpoint (never uses session cookies or per-req tx).
+	mux.Handle("/mcp", s.mcpSrv)
 
 	// Protected API routes (deny-by-default in team mode via wrapAPI)
 	apiMux := http.NewServeMux()
@@ -91,8 +100,11 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 
 	apiMux.HandleFunc("GET /api/projects/{key}/issues/{issueKey}/comments", s.handleListComments)
 	apiMux.HandleFunc("POST /api/projects/{key}/issues/{issueKey}/comments", s.handleAddComment)
+	apiMux.HandleFunc("POST /api/projects/{key}/issues/{issueKey}/dispatch", s.handleDispatchIssue)
 	apiMux.HandleFunc("GET /api/projects/{key}/issues/{issueKey}/diff", s.handleGetIssueDiff)
 	apiMux.HandleFunc("GET /api/projects/{key}/runs/{runId}/events", s.handleListRunEvents)
+	apiMux.HandleFunc("POST /api/projects/{key}/runs/{runId}/cancel", s.handleCancelRun)
+	apiMux.HandleFunc("POST /api/projects/{key}/mcp/token", s.handleRotateMCPToken)
 
 	apiMux.HandleFunc("GET /api/projects/{key}/agents", s.handleListAgents)
 	apiMux.HandleFunc("POST /api/projects/{key}/agents", s.handleCreateAgent)
@@ -660,6 +672,73 @@ func (s *Server) handleListRunEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, events)
+}
+
+func (s *Server) handleDispatchIssue(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AgentID    string `json:"agent_id"`
+		Kind       string `json:"kind"`
+		Prompt     string `json:"prompt"`
+		ResumeLast bool   `json:"resume_last"`
+	}
+	_ = decodeJSON(r, &req)
+	baseURL := "http://" + r.Host
+	if r.TLS != nil {
+		baseURL = "https://" + r.Host
+	}
+	runRec, err := s.runs.Dispatch(r.Context(), runner.DispatchInput{
+		ProjectKey: r.PathValue("key"),
+		IssueKey:   r.PathValue("issueKey"),
+		AgentID:    req.AgentID,
+		Kind:       req.Kind,
+		Prompt:     req.Prompt,
+		BaseAPIURL: baseURL,
+		ResumeLast: req.ResumeLast,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, runRec)
+}
+
+func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
+	if err := s.runs.Cancel(r.PathValue("runId")); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"canceled": true})
+}
+
+func (s *Server) handleRotateMCPToken(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), key)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	rawTok, err := s.svc.RotateProjectAPIToken(r.Context(), proj.Key)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	baseURL := fmt.Sprintf("%s://%s", scheme, r.Host)
+	reconciled := false
+	if proj.RootDir != "" {
+		if err := mcp.ReconcileProjectMCPConfig(r.Context(), proj.RootDir, baseURL, rawTok); err == nil {
+			reconciled = true
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":            rawTok,
+		"endpoint":         baseURL + "/mcp",
+		"reconciled_file":  reconciled,
+		"stdio_command":    mcp.CadenceCommand(),
+	})
 }
 
 func (s *Server) handleListWorktrees(w http.ResponseWriter, r *http.Request) {

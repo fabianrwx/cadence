@@ -186,10 +186,10 @@ export function EpicsDagView({
                 <span className="font-semibold">{pct}%</span>
               </div>
 
-              <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-                <span className="inline-flex items-center gap-1 font-mono truncate max-w-[190px]" title={ep.integration_branch}>
+              <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+                <span className="inline-flex items-center gap-1 font-mono truncate flex-1 min-w-0" title={ep.integration_branch}>
                   <GitBranch className="w-3 h-3 shrink-0" />
-                  {ep.integration_branch}
+                  <span className="truncate">{ep.integration_branch}</span>
                 </span>
                 {ep.pr_url && (
                   <a

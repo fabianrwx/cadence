@@ -112,6 +112,22 @@ export const api = {
 
   listWorktrees: (key: string) => request<WorktreeInfo[]>(`/api/projects/${key}/worktrees`),
   listAudit: (key: string) => request<AuditEvent[]>(`/api/projects/${key}/audit`),
+  dispatchIssue: (key: string, issueKey: string, payload: Record<string, unknown> = {}) =>
+    request<Record<string, unknown>>(`/api/projects/${key}/issues/${issueKey}/dispatch`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  cancelRun: (key: string, runId: string) =>
+    request<{ canceled: boolean }>(`/api/projects/${key}/runs/${runId}/cancel`, { method: 'POST' }),
+  listRunEvents: (key: string, runId: string) =>
+    request<Array<{ id: number; run_id: string; seq: number; kind: string; payload: Record<string, unknown>; created_at: string }>>(
+      `/api/projects/${key}/runs/${runId}/events`,
+    ),
+  rotateMCPToken: (key: string) =>
+    request<{ token: string; endpoint: string; reconciled_file: boolean; stdio_command: string }>(
+      `/api/projects/${key}/mcp/token`,
+      { method: 'POST' },
+    ),
 }
 
 /**
@@ -139,6 +155,13 @@ export function useProjectEvents(projectKey: string | undefined) {
     es.addEventListener('dependency.added', refreshIssues)
     es.addEventListener('comment.created', refreshIssues)
     es.addEventListener('run.queued', refreshIssues)
+    es.addEventListener('run.started', refreshIssues)
+    es.addEventListener('run.finished', refreshIssues)
+    es.addEventListener('run.event', () => {
+      void qc.invalidateQueries({ queryKey: ['run-events', projectKey] })
+      void qc.invalidateQueries({ queryKey: ['issue-detail', projectKey] })
+    })
+    es.addEventListener('budget.alert', refreshIssues)
     es.addEventListener('epic.created', () => {
       void qc.invalidateQueries({ queryKey: ['epics', projectKey] })
     })

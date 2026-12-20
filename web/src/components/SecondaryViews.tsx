@@ -362,7 +362,27 @@ export function AgentsView({ projectKey, agents }: { projectKey: string; agents:
 
 export function SettingsView({ project }: { project: Project }) {
   const qc = useQueryClient()
-  const [tab, setTab] = useState<'general' | 'workflow' | 'git' | 'audit'>('general')
+  const [tab, setTab] = useState<'general' | 'workflow' | 'git' | 'mcp' | 'audit'>('general')
+  const [mcpTokenInfo, setMcpTokenInfo] = useState<{
+    token: string
+    endpoint: string
+    reconciled_file: boolean
+    stdio_command: string
+  } | null>(null)
+  const [copiedKey, setCopiedKey] = useState('')
+  const copyText = (key: string, value: string) => {
+    void navigator.clipboard?.writeText(value)
+    setCopiedKey(key)
+    setTimeout(() => setCopiedKey(''), 1800)
+  }
+  const rotateMcpMut = useMutation({
+    mutationFn: () => api.rotateMCPToken(project.key),
+    onSuccess: (res) => {
+      setErrMsg('')
+      setMcpTokenInfo(res)
+    },
+    onError: (err: Error) => setErrMsg(err.message),
+  })
   const [name, setName] = useState(project.name)
   const [desc, setDesc] = useState(project.description)
   const [rootDir, setRootDir] = useState(project.root_dir)
@@ -413,6 +433,7 @@ export function SettingsView({ project }: { project: Project }) {
             ['general', 'General'],
             ['workflow', 'Workflow & Budgets'],
             ['git', 'Git & Credentials'],
+            ['mcp', 'MCP & Agent API'],
             ['audit', 'Security Audit Log'],
           ] as const
         ).map(([id, label]) => (
@@ -535,6 +556,89 @@ export function SettingsView({ project }: { project: Project }) {
           >
             Save Git Security Settings
           </button>
+        </div>
+      )}
+
+      {tab === 'mcp' && (
+        <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] p-5 space-y-4 text-xs">
+          <div>
+            <h3 className="text-sm font-bold text-[var(--text-primary)] mb-1">Model Context Protocol (MCP) Server</h3>
+            <p className="text-[var(--text-muted)]">
+              Connect Claude Code, Gemini CLI, Codex, or custom agents to Cadence&apos;s 12 typed SDLC tools over Streamable HTTP or the daemon-proxied stdio bridge (zero SQLite lock contention).
+            </p>
+          </div>
+          <button
+            onClick={() => rotateMcpMut.mutate()}
+            disabled={rotateMcpMut.isPending}
+            className="px-4 py-2 rounded bg-[var(--brand)] text-white font-semibold hover:bg-[var(--brand-hover)]"
+          >
+            Generate / Rotate Project MCP Token
+          </button>
+
+          {mcpTokenInfo && (
+            <div className="space-y-3 pt-2 border-t border-[var(--border-subtle)]">
+              <div className="p-3 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200">
+                Copy this token now — Cadence stores only its SHA-256 digest and will not show it again.
+                {mcpTokenInfo.reconciled_file && ' (.mcp.json in your local repo was updated automatically!)'}
+              </div>
+              <Field label="Streamable HTTP Endpoint">
+                <pre className="p-2.5 rounded bg-[var(--bg-subtle)] font-mono overflow-x-auto">{mcpTokenInfo.endpoint}</pre>
+              </Field>
+              <Field label="Bearer Token">
+                <div className="flex items-center gap-2">
+                  <pre className="flex-1 p-2.5 rounded bg-[var(--bg-subtle)] font-mono overflow-x-auto">{mcpTokenInfo.token}</pre>
+                  <button
+                    type="button"
+                    onClick={() => copyText('token', mcpTokenInfo.token)}
+                    className="px-2.5 py-2 rounded border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)] font-semibold shrink-0"
+                  >
+                    {copiedKey === 'token' ? 'Copied!' : 'Copy'}
+                  </button>
+                </div>
+              </Field>
+              <Field label=".mcp.json (Daemon-Proxied Stdio)">
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      copyText(
+                        'mcpjson',
+                        JSON.stringify(
+                          {
+                            mcpServers: {
+                              cadence: {
+                                command: mcpTokenInfo.stdio_command,
+                                args: ['mcp', '--url', mcpTokenInfo.endpoint, '--token', mcpTokenInfo.token],
+                              },
+                            },
+                          },
+                          null,
+                          2,
+                        ),
+                      )
+                    }
+                    className="absolute right-2 top-2 px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11px] font-semibold"
+                  >
+                    {copiedKey === 'mcpjson' ? 'Copied!' : 'Copy'}
+                  </button>
+                  <pre className="p-3 rounded bg-[var(--bg-subtle)] font-mono overflow-x-auto text-[11px]">
+{JSON.stringify(
+  {
+    mcpServers: {
+      cadence: {
+        command: mcpTokenInfo.stdio_command,
+        args: ['mcp', '--url', mcpTokenInfo.endpoint, '--token', mcpTokenInfo.token],
+      },
+    },
+  },
+  null,
+  2,
+)}
+                  </pre>
+                </div>
+              </Field>
+            </div>
+          )}
         </div>
       )}
 

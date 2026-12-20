@@ -221,6 +221,124 @@ func (s *Store) ListRunEvents(ctx context.Context, runID string) ([]RunEvent, er
 	return out, rows.Err()
 }
 
+func (s *Store) TouchAgentRunHeartbeat(ctx context.Context, runID, sessionID string, tokensIn, tokensOut, cacheRead int64, costUSD float64) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE agent_runs SET
+			heartbeat_at = ?,
+			cli_session_id = CASE WHEN ? != '' THEN ? ELSE cli_session_id END,
+			tokens_in = ?, tokens_out = ?, cache_read_tokens = ?, cost_usd = ?
+		WHERE id = ?`,
+		nowUTC(), sessionID, sessionID, tokensIn, tokensOut, cacheRead, costUSD, runID,
+	)
+	return err
+}
+
+func (s *Store) FinishAgentRun(ctx context.Context, runID, status string, exitCode int, errSummary, sessionID string, tokensIn, tokensOut, cacheRead int64, costUSD float64) error {
+	now := nowUTC()
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE agent_runs SET
+			status = ?, exit_code = ?, error_summary = ?,
+			cli_session_id = CASE WHEN ? != '' THEN ? ELSE cli_session_id END,
+			tokens_in = ?, tokens_out = ?, cache_read_tokens = ?, cost_usd = ?,
+			heartbeat_at = ?, finished_at = ?
+		WHERE id = ?`,
+		status, exitCode, errSummary, sessionID, sessionID,
+		tokensIn, tokensOut, cacheRead, costUSD, now, now, runID,
+	)
+	return err
+}
+
+func (s *Store) SumProjectSpendUSD(ctx context.Context, projectID string) (float64, error) {
+	var total float64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(cost_usd), 0) FROM issues WHERE project_id = ?`, projectID).Scan(&total)
+	return total, err
+}
+
+// Memory represents a durable project or cross-project engineering lesson.
+type Memory struct {
+	ID            string `json:"id"`
+	ProjectID     string `json:"project_id,omitempty"`
+	Scope         string `json:"scope"`
+	SourceIssueID string `json:"source_issue_id,omitempty"`
+	SourceKind    string `json:"source_kind"`
+	Category      string `json:"category"`
+	FilePattern   string `json:"file_pattern"`
+	ErrorEvidence string `json:"error_evidence"`
+	Lesson        string `json:"lesson"`
+	Effective     bool   `json:"effective"`
+	CreatedAt     string `json:"created_at"`
+}
+
+func (s *Store) CreateMemory(ctx context.Context, m Memory) (Memory, error) {
+	if m.CreatedAt == "" {
+		m.CreatedAt = nowUTC()
+	}
+	if m.Scope == "" {
+		m.Scope = "project"
+	}
+	if m.SourceKind == "" {
+		m.SourceKind = "manual"
+	}
+	if m.Category == "" {
+		m.Category = "general"
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO memories (id, project_id, scope, source_issue_id, source_kind, category, file_pattern, error_evidence, lesson, effective, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ID, nullStr(m.ProjectID), m.Scope, nullStr(m.SourceIssueID), m.SourceKind,
+		m.Category, m.FilePattern, m.ErrorEvidence, m.Lesson, boolToInt(m.Effective), m.CreatedAt,
+	)
+	if err != nil {
+		return Memory{}, err
+	}
+	return m, nil
+}
+
+// ListEffectiveMemories returns effective project-scoped AND globally promoted lessons
+// (fixing Shepherd v1's leak where MCP reads missed global lessons and included superseded ones).
+func (s *Store) ListEffectiveMemories(ctx context.Context, projectID string, limit int) ([]Memory, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, COALESCE(project_id, ''), scope, COALESCE(source_issue_id, ''),
+		       source_kind, category, file_pattern, error_evidence, lesson, effective, created_at
+		FROM memories
+		WHERE effective = 1 AND (project_id = ? OR scope = 'global')
+		ORDER BY created_at DESC LIMIT ?`, projectID, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Memory, 0)
+	for rows.Next() {
+		var m Memory
+		var eff int
+		if err := rows.Scan(&m.ID, &m.ProjectID, &m.Scope, &m.SourceIssueID, &m.SourceKind,
+			&m.Category, &m.FilePattern, &m.ErrorEvidence, &m.Lesson, &eff, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		m.Effective = eff != 0
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateProjectAPITokenHash(ctx context.Context, projectID, hash string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE projects SET api_token_hash = ?, updated_at = ? WHERE id = ?`, hash, nowUTC(), projectID)
+	return err
+}
+
+func (s *Store) GetProjectByAPITokenHash(ctx context.Context, hash string) (Project, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+projectColumns+` FROM projects WHERE api_token_hash = ? AND api_token_hash != ''`, hash)
+	p, err := scanProject(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Project{}, ErrNotFound
+	}
+	return p, err
+}
+
 // GetAgentByHandle resolves an agent within a project by handle (case-insensitive).
 func (s *Store) GetAgentByHandle(ctx context.Context, projectID, handle string) (Agent, error) {
 	var a Agent

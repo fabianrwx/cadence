@@ -129,7 +129,9 @@ export function BacklogView({
           <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]">
             <div className="flex items-center gap-2">
               <h2 className="text-sm font-bold text-[var(--text-primary)]">Active Delivery Board</h2>
-              <span className="text-xs text-[var(--text-muted)]">({activeIssues.length} issues)</span>
+              <span className="text-xs text-[var(--text-muted)]">
+                ({activeIssues.length} {activeIssues.length === 1 ? 'issue' : 'issues'})
+              </span>
             </div>
           </div>
           <div className="divide-y divide-[var(--border-subtle)] bg-[var(--bg-card)]">
@@ -157,7 +159,9 @@ export function BacklogView({
           <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]">
             <div className="flex items-center gap-2">
               <h2 className="text-sm font-bold text-[var(--text-primary)]">Backlog</h2>
-              <span className="text-xs text-[var(--text-muted)]">({backlogIssues.length} issues)</span>
+              <span className="text-xs text-[var(--text-muted)]">
+                ({backlogIssues.length} {backlogIssues.length === 1 ? 'issue' : 'issues'})
+              </span>
             </div>
           </div>
           <div className="divide-y divide-[var(--border-subtle)] bg-[var(--bg-card)]">

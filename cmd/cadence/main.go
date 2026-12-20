@@ -17,6 +17,7 @@ import (
 	"github.com/fabianrwx/cadence/internal/api"
 	"github.com/fabianrwx/cadence/internal/domain"
 	"github.com/fabianrwx/cadence/internal/events"
+	"github.com/fabianrwx/cadence/internal/mcp"
 	"github.com/fabianrwx/cadence/internal/secret"
 	"github.com/fabianrwx/cadence/internal/service"
 	"github.com/fabianrwx/cadence/internal/store"
@@ -44,8 +45,12 @@ func main() {
 		if err := runBackup(os.Args[2:]); err != nil {
 			log.Fatal(err)
 		}
+	case "mcp":
+		if err := runMCPProxy(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "usage: cadence <serve|init-user|backup> [flags]\n")
+		fmt.Fprintf(os.Stderr, "usage: cadence <serve|init-user|backup|mcp> [flags]\n")
 		os.Exit(2)
 	}
 }
@@ -185,6 +190,16 @@ func runBackup(args []string) error {
 	}
 	fmt.Printf("Online consistent backup written to %s (credential.key intentionally excluded)\n", absOut)
 	return nil
+}
+
+func runMCPProxy(args []string) error {
+	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+	endpoint := fs.String("url", "http://127.0.0.1:8080/mcp", "Running Cadence daemon MCP endpoint URL")
+	token := fs.String("token", os.Getenv("CADENCE_MCP_TOKEN"), "Project MCP API token")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	return mcp.RunStdioProxy(context.Background(), *endpoint, *token, os.Stdin, os.Stdout)
 }
 
 func seedSampleProject(ctx context.Context, svc *service.Service) error {

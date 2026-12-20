@@ -1,0 +1,451 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/fabianrwx/cadence/internal/domain"
+	"github.com/fabianrwx/cadence/internal/events"
+	"github.com/fabianrwx/cadence/internal/store"
+	"github.com/fabianrwx/cadence/internal/vcs"
+)
+
+var (
+	ErrMaxConcurrent = errors.New("runner: project max concurrent runs reached")
+	ErrBudgetCap     = errors.New("runner: budget cap reached")
+	ErrRunNotActive  = errors.New("runner: run is not currently active")
+)
+
+// DispatchInput requests launching an agent on an issue.
+type DispatchInput struct {
+	ProjectKey  string
+	IssueKey    string
+	AgentID     string // optional; falls back to issue.AssignedAgentID
+	Kind        string // "implement" | "review" | "heal" | "directive"
+	Prompt      string // optional custom directive; otherwise built from issue spec
+	BaseAPIURL  string // loopback URL passed to agent env for MCP/REST callbacks
+	ResumeLast  bool
+}
+
+// Manager coordinates active headless agent subprocesses, enforces per-project
+// concurrency limits and real USD budget circuit breakers, persists structured
+// RunEvents, and broadcasts live updates over the SSE EventBus.
+type Manager struct {
+	store  *store.Store
+	bus    *events.Bus
+	runner Runner
+
+	mu      sync.Mutex
+	active  map[string]RunHandle // runID -> handle
+	byProj  map[string]int       // projectID -> active count
+	timeout time.Duration
+}
+
+func NewManager(st *store.Store, bus *events.Bus, r Runner) *Manager {
+	if r == nil {
+		r = NewLocalExecRunner()
+	}
+	return &Manager{
+		store:   st,
+		bus:     bus,
+		runner:  r,
+		active:  make(map[string]RunHandle),
+		byProj:  make(map[string]int),
+		timeout: 30 * time.Minute,
+	}
+}
+
+// ActiveRunIDs returns currently executing run IDs.
+func (m *Manager) ActiveRunIDs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(m.active))
+	for id := range m.active {
+		out = append(out, id)
+	}
+	return out
+}
+
+// Dispatch starts a structured agent run inside the issue's isolated worktree
+// (provisioning the worktree automatically when project.RootDir is a Git repo).
+func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRun, error) {
+	proj, err := m.store.GetProjectByKeyOrID(ctx, in.ProjectKey)
+	if err != nil {
+		return store.AgentRun{}, err
+	}
+	iss, err := m.store.GetIssue(ctx, proj.ID, in.IssueKey)
+	if err != nil {
+		return store.AgentRun{}, err
+	}
+
+	// Enforce issue & project USD budget caps BEFORE launching.
+	if iss.BudgetUSD > 0 && iss.CostUSD >= iss.BudgetUSD {
+		return store.AgentRun{}, fmt.Errorf("%w: issue %s spent $%.2f / $%.2f", ErrBudgetCap, iss.Key, iss.CostUSD, iss.BudgetUSD)
+	}
+	projSpend, err := m.store.SumProjectSpendUSD(ctx, proj.ID)
+	if err == nil && proj.BudgetLimitUSD > 0 && projSpend >= proj.BudgetLimitUSD {
+		return store.AgentRun{}, fmt.Errorf("%w: project %s spent $%.2f / $%.2f", ErrBudgetCap, proj.Key, projSpend, proj.BudgetLimitUSD)
+	}
+
+	agentID := in.AgentID
+	if agentID == "" {
+		agentID = iss.AssignedAgentID
+	}
+	if agentID == "" {
+		return store.AgentRun{}, errors.New("runner: no agent assigned to issue")
+	}
+	agents, err := m.store.ListAgents(ctx, proj.ID)
+	if err != nil {
+		return store.AgentRun{}, err
+	}
+	var ag *store.Agent
+	for i := range agents {
+		if agents[i].ID == agentID {
+			ag = &agents[i]
+			break
+		}
+	}
+	if ag == nil {
+		return store.AgentRun{}, store.ErrNotFound
+	}
+	if !ag.Enabled {
+		return store.AgentRun{}, fmt.Errorf("runner: agent @%s is disabled", ag.Handle)
+	}
+
+	// Concurrency guard.
+	m.mu.Lock()
+	if proj.MaxConcurrentRuns > 0 && m.byProj[proj.ID] >= proj.MaxConcurrentRuns {
+		m.mu.Unlock()
+		return store.AgentRun{}, fmt.Errorf("%w (%d/%d)", ErrMaxConcurrent, m.byProj[proj.ID], proj.MaxConcurrentRuns)
+	}
+	m.byProj[proj.ID]++
+	m.mu.Unlock()
+
+	releaseSlot := func() {
+		m.mu.Lock()
+		m.byProj[proj.ID]--
+		if m.byProj[proj.ID] <= 0 {
+			delete(m.byProj, proj.ID)
+		}
+		m.mu.Unlock()
+	}
+
+	// Provision isolated Git worktree if project.RootDir is a real Git repo.
+	workDir := iss.WorktreePath
+	if proj.RootDir != "" {
+		if _, gitErr := vcs.HeadSHA(ctx, proj.RootDir); gitErr == nil {
+			if workDir == "" {
+				workDir = filepath.Join(proj.RootDir, ".worktrees", fmt.Sprintf("issue-%s", strings.ToLower(iss.Key)))
+			}
+			baseBranch := proj.DefaultBranch
+			if iss.EpicID != "" {
+				if epics, eErr := m.store.ListEpics(ctx, proj.ID, proj.Key); eErr == nil {
+					for _, ep := range epics {
+						if ep.ID == iss.EpicID && ep.IntegrationBranch != "" {
+							// Ensure epic branch exists off default branch first.
+							if _, refErr := vcs.RunGit(ctx, proj.RootDir, "rev-parse", "--verify", "refs/heads/"+ep.IntegrationBranch); refErr != nil {
+								_, _ = vcs.RunGit(ctx, proj.RootDir, "branch", ep.IntegrationBranch, proj.DefaultBranch)
+							}
+							baseBranch = ep.IntegrationBranch
+							break
+						}
+					}
+				}
+			}
+			if err := vcs.EnsureWorktree(ctx, proj.RootDir, workDir, iss.BranchName, baseBranch); err != nil {
+				releaseSlot()
+				return store.AgentRun{}, fmt.Errorf("runner: provision worktree: %w", err)
+			}
+			if iss.WorktreePath != workDir {
+				iss.WorktreePath = workDir
+				_, _ = m.store.UpdateIssue(ctx, iss, "")
+			}
+		} else if workDir == "" {
+			workDir = proj.RootDir
+		}
+	}
+
+	kind := in.Kind
+	if kind == "" {
+		kind = "implement"
+	}
+
+	// Optionally resume previous CLI session on this issue for rework / directives.
+	var resumeID string
+	if in.ResumeLast {
+		if prevRuns, err := m.store.ListRunsByIssue(ctx, iss.ID); err == nil {
+			for _, pr := range prevRuns {
+				if pr.AgentID == ag.ID && pr.CLISessionID != "" {
+					resumeID = pr.CLISessionID
+					break
+				}
+			}
+		}
+	}
+
+	prompt := strings.TrimSpace(in.Prompt)
+	if prompt == "" {
+		prompt = buildIssuePrompt(proj, iss, *ag, kind)
+	}
+
+	runID := uuid.NewString()
+	runRec, err := m.store.CreateAgentRun(ctx, store.AgentRun{
+		ID:            runID,
+		ProjectID:     proj.ID,
+		IssueID:       iss.ID,
+		AgentID:       ag.ID,
+		AgentName:     ag.Name,
+		Kind:          kind,
+		Status:        "running",
+		Provider:      ag.Provider,
+		Model:         ag.Model,
+		CLISessionID:  resumeID,
+		WorktreePath:  workDir,
+		PromptSummary: truncate(prompt, 300),
+	})
+	if err != nil {
+		releaseSlot()
+		return store.AgentRun{}, err
+	}
+
+	extraEnv := []string{
+		"CADENCE_PROJECT_KEY=" + proj.Key,
+		"CADENCE_ISSUE_KEY=" + iss.Key,
+		"CADENCE_RUN_ID=" + runID,
+		"CADENCE_AGENT_HANDLE=" + ag.Handle,
+	}
+	if in.BaseAPIURL != "" {
+		extraEnv = append(extraEnv, "CADENCE_API_URL="+in.BaseAPIURL)
+	}
+
+	handle, err := m.runner.Start(context.Background(), RunRequest{
+		RunID:       runID,
+		ProjectID:   proj.ID,
+		ProjectKey:  proj.Key,
+		IssueID:     iss.ID,
+		IssueKey:    iss.Key,
+		AgentID:     ag.ID,
+		AgentHandle: ag.Handle,
+		Provider:    ag.Provider,
+		Model:       ag.Model,
+		CLICommand:  ag.CLICommand,
+		WorkDir:     workDir,
+		Prompt:      prompt,
+		ResumeID:    resumeID,
+		ExtraEnv:    extraEnv,
+		Timeout:     m.timeout,
+	})
+	if err != nil {
+		releaseSlot()
+		_ = m.store.FinishAgentRun(ctx, runID, "failed", 1, err.Error(), resumeID, 0, 0, 0, 0)
+		return store.AgentRun{}, err
+	}
+
+	m.mu.Lock()
+	m.active[runID] = handle
+	m.mu.Unlock()
+
+	// Mark agent working + move issue to in_progress if starting from backlog/todo.
+	ag.Status = "working"
+	_, _ = m.store.UpdateAgent(ctx, *ag)
+	if kind == "implement" && (iss.Status == domain.StatusBacklog || iss.Status == domain.StatusTodo) {
+		iss.Status = domain.StatusInProgress
+		_, _ = m.store.UpdateIssue(ctx, iss, "")
+	}
+
+	m.bus.Publish(events.Event{Type: "run.started", ProjectID: proj.ID, EntityID: runID, Payload: runRec})
+	m.bus.Publish(events.Event{Type: "issue.updated", ProjectID: proj.ID, EntityID: iss.ID, Payload: iss})
+
+	go m.supervise(proj, iss, *ag, runRec, handle, releaseSlot)
+	return runRec, nil
+}
+
+// Cancel terminates an active agent run cleanly via its OS process group.
+func (m *Manager) Cancel(runID string) error {
+	m.mu.Lock()
+	h, ok := m.active[runID]
+	m.mu.Unlock()
+	if !ok {
+		return ErrRunNotActive
+	}
+	return h.Cancel()
+}
+
+func (m *Manager) supervise(proj store.Project, iss store.Issue, ag store.Agent, runRec store.AgentRun, handle RunHandle, releaseSlot func()) {
+	defer func() {
+		m.mu.Lock()
+		delete(m.active, runRec.ID)
+		m.mu.Unlock()
+		releaseSlot()
+	}()
+
+	ctx := context.Background()
+	seq := 0
+	var lastCost float64
+	var lastIn, lastOut, lastCache int64
+	budgetTripped := false
+
+	for ev := range handle.Events() {
+		seq++
+		stored, err := m.store.AppendRunEvent(ctx, runRec.ID, seq, ev.Kind, ev)
+		if err == nil {
+			m.bus.Publish(events.Event{
+				Type:      "run.event",
+				ProjectID: proj.ID,
+				EntityID:  runRec.ID,
+				Payload:   stored,
+			})
+		}
+
+		// Live usage & real budget circuit breaker.
+		if ev.Kind == "usage" {
+			if ev.TokensIn > lastIn {
+				lastIn = ev.TokensIn
+			}
+			if ev.TokensOut > lastOut {
+				lastOut = ev.TokensOut
+			}
+			if ev.CacheReadTokens > lastCache {
+				lastCache = ev.CacheReadTokens
+			}
+			if ev.CostUSD > lastCost {
+				lastCost = ev.CostUSD
+			}
+			_ = m.store.TouchAgentRunHeartbeat(ctx, runRec.ID, ev.SessionID, lastIn, lastOut, lastCache, lastCost)
+
+			if !budgetTripped && iss.BudgetUSD > 0 && (iss.CostUSD+lastCost) >= iss.BudgetUSD {
+				budgetTripped = true
+				_ = handle.Cancel()
+				m.bus.Publish(events.Event{
+					Type:      "budget.alert",
+					ProjectID: proj.ID,
+					EntityID:  iss.ID,
+					Payload: map[string]any{
+						"issue_key": iss.Key,
+						"spent_usd": iss.CostUSD + lastCost,
+						"limit_usd": iss.BudgetUSD,
+					},
+				})
+			}
+		} else {
+			_ = m.store.TouchAgentRunHeartbeat(ctx, runRec.ID, ev.SessionID, lastIn, lastOut, lastCache, lastCost)
+		}
+	}
+
+	res := handle.Wait()
+	if res.CostUSD < lastCost {
+		res.CostUSD = lastCost
+	}
+	if res.TokensIn < lastIn {
+		res.TokensIn = lastIn
+	}
+	if res.TokensOut < lastOut {
+		res.TokensOut = lastOut
+	}
+	if res.CacheReadTokens < lastCache {
+		res.CacheReadTokens = lastCache
+	}
+
+	finalStatus := "succeeded"
+	switch {
+	case budgetTripped:
+		finalStatus = "canceled"
+		res.ErrorSummary = fmt.Sprintf("Budget circuit breaker tripped ($%.2f / $%.2f)", iss.CostUSD+res.CostUSD, iss.BudgetUSD)
+	case res.TimedOut:
+		finalStatus = "timed_out"
+	case res.Canceled:
+		finalStatus = "canceled"
+	case res.ExitCode != 0:
+		finalStatus = "failed"
+	}
+
+	_ = m.store.FinishAgentRun(ctx, runRec.ID, finalStatus, res.ExitCode, res.ErrorSummary, res.SessionID, res.TokensIn, res.TokensOut, res.CacheReadTokens, res.CostUSD)
+
+	// Roll real tokens & USD spend up onto the issue.
+	if latestIss, err := m.store.GetIssue(ctx, proj.ID, iss.ID); err == nil {
+		latestIss.CostUSD += res.CostUSD
+		latestIss.TokensIn += res.TokensIn
+		latestIss.TokensOut += res.TokensOut
+		if budgetTripped {
+			latestIss.Status = domain.StatusEscalated
+			latestIss.NeedsHuman = true
+			latestIss.HumanReason = res.ErrorSummary
+		} else if finalStatus == "failed" || finalStatus == "timed_out" {
+			latestIss.NeedsHuman = true
+			latestIss.HumanReason = fmt.Sprintf("Agent @%s run %s (exit %d): %s", ag.Handle, finalStatus, res.ExitCode, truncate(res.ErrorSummary, 160))
+		}
+		_, _ = m.store.UpdateIssue(ctx, latestIss, "")
+		m.bus.Publish(events.Event{Type: "issue.updated", ProjectID: proj.ID, EntityID: latestIss.ID, Payload: latestIss})
+	}
+
+	// Post agent's final summary response as a real comment on the ticket!
+	if strings.TrimSpace(res.LastMessage) != "" {
+		cmt, err := m.store.CreateComment(ctx, store.IssueComment{
+			ID:            uuid.NewString(),
+			ProjectID:     proj.ID,
+			IssueID:       iss.ID,
+			AuthorAgentID: ag.ID,
+			Kind:          domain.CommentRegular,
+			Body:          truncate(res.LastMessage, 4000),
+		})
+		if err == nil {
+			cmt.AuthorName = ag.Name
+			cmt.AuthorKind = "agent"
+			cmt.AuthorColor = ag.AvatarColor
+			m.bus.Publish(events.Event{Type: "comment.created", ProjectID: proj.ID, EntityID: iss.ID, Payload: cmt})
+		}
+	}
+
+	// Restore agent status.
+	ag.Status = "idle"
+	if budgetTripped || finalStatus == "failed" {
+		ag.Status = "blocked"
+	}
+	_, _ = m.store.UpdateAgent(ctx, ag)
+
+	m.bus.Publish(events.Event{
+		Type:      "run.finished",
+		ProjectID: proj.ID,
+		EntityID:  runRec.ID,
+		Payload: map[string]any{
+			"run_id":   runRec.ID,
+			"issue_id": iss.ID,
+			"status":   finalStatus,
+			"cost_usd": res.CostUSD,
+		},
+	})
+}
+
+func buildIssuePrompt(proj store.Project, iss store.Issue, ag store.Agent, kind string) string {
+	var b strings.Builder
+	if ag.SystemPrompt != "" {
+		b.WriteString(ag.SystemPrompt + "\n\n")
+	}
+	fmt.Fprintf(&b, "Project: %s (%s)\n", proj.Name, proj.Key)
+	fmt.Fprintf(&b, "Issue: %s — %s\n", iss.Key, iss.Title)
+	fmt.Fprintf(&b, "Type: %s | Priority: %s | Discipline: %s | Branch: %s\n", iss.IssueType, iss.Priority, iss.Discipline, iss.BranchName)
+	fmt.Fprintf(&b, "Task Mode: %s\n\n", kind)
+	if iss.Description != "" {
+		b.WriteString("Description:\n" + iss.Description + "\n\n")
+	}
+	if len(iss.AcceptanceCriteria) > 0 {
+		b.WriteString("Acceptance Criteria:\n")
+		for _, ac := range iss.AcceptanceCriteria {
+			mark := "[ ]"
+			if ac.Done {
+				mark = "[x]"
+			}
+			fmt.Fprintf(&b, "- %s %s\n", mark, ac.Text)
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("Use Cadence MCP tools to update issue state, post comments, and submit for QA review after committing and testing your changes.")
+	return b.String()
+}

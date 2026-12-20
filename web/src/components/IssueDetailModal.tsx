@@ -60,6 +60,7 @@ export function IssueDetailModal({
   const [commentBody, setCommentBody] = useState('')
   const [showMentionMenu, setShowMentionMenu] = useState(false)
   const [linkTargetId, setLinkTargetId] = useState('')
+  const [expandedRunId, setExpandedRunId] = useState<string>('')
   const [errorMsg, setErrorMsg] = useState('')
 
   const detailQuery = useQuery({
@@ -67,10 +68,10 @@ export function IssueDetailModal({
     queryFn: () => api.getIssueDetail(projectKey, issueKey),
   })
 
-  const diffQuery = useQuery({
-    queryKey: ['issue-diff', projectKey, issueKey],
-    queryFn: () => api.getIssueDiff(projectKey, issueKey),
-    enabled: tab === 'diff',
+  const runEventsQuery = useQuery({
+    queryKey: ['run-events', projectKey, expandedRunId],
+    queryFn: () => api.listRunEvents(projectKey, expandedRunId),
+    enabled: tab === 'runs' && Boolean(expandedRunId),
   })
 
   const invalidate = () => {
@@ -79,6 +80,28 @@ export function IssueDetailModal({
     void qc.invalidateQueries({ queryKey: ['epics', projectKey] })
     void qc.invalidateQueries({ queryKey: ['dag', projectKey] })
   }
+
+  const dispatchMut = useMutation({
+    mutationFn: () => api.dispatchIssue(projectKey, issueKey, { kind: 'implement', resume_last: true }),
+    onSuccess: () => {
+      setTab('runs')
+      setErrorMsg('')
+      invalidate()
+    },
+    onError: (err: Error) => setErrorMsg(err.message),
+  })
+
+  const cancelRunMut = useMutation({
+    mutationFn: (runId: string) => api.cancelRun(projectKey, runId),
+    onSuccess: invalidate,
+    onError: (err: Error) => setErrorMsg(err.message),
+  })
+
+  const diffQuery = useQuery({
+    queryKey: ['issue-diff', projectKey, issueKey],
+    queryFn: () => api.getIssueDiff(projectKey, issueKey),
+    enabled: tab === 'diff',
+  })
 
   const updateMut = useMutation({
     mutationFn: (patch: Record<string, unknown>) => api.updateIssue(projectKey, issueKey, patch),
@@ -193,6 +216,29 @@ export function IssueDetailModal({
           </div>
 
           <div className="flex items-center gap-2">
+            {runs.find((r) => r.status === 'running') ? (
+              <button
+                onClick={() => {
+                  const running = runs.find((r) => r.status === 'running')
+                  if (running) cancelRunMut.mutate(running.id)
+                }}
+                disabled={cancelRunMut.isPending}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-semibold bg-red-600 text-white hover:bg-red-700"
+              >
+                <X className="w-3.5 h-3.5" />
+                Stop Run
+              </button>
+            ) : (
+              <button
+                onClick={() => dispatchMut.mutate()}
+                disabled={dispatchMut.isPending || !issue.assigned_agent_id}
+                title={issue.assigned_agent_id ? 'Launch assigned headless agent in worktree' : 'Assign an agent first'}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-semibold bg-[var(--brand)] text-white hover:bg-[var(--brand-hover)] disabled:opacity-40"
+              >
+                <Play className="w-3.5 h-3.5" />
+                Run Agent
+              </button>
+            )}
             {issue.needs_human && (
               <button
                 onClick={() => updateMut.mutate({ needs_human: false, human_reason: '' })}
@@ -213,6 +259,7 @@ export function IssueDetailModal({
             </button>
             <button
               onClick={onClose}
+              aria-label="Close modal"
               className="p-1.5 rounded hover:bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             >
               <X className="w-4 h-4" />
@@ -583,37 +630,85 @@ export function IssueDetailModal({
                 <div className="space-y-2.5">
                   {runs.length === 0 ? (
                     <div className="p-6 text-center text-xs text-[var(--text-muted)] border border-dashed border-[var(--border-subtle)] rounded">
-                      No agent runs yet. Assign an agent or @mention one in Comments to start a structured run.
+                      No agent runs yet. Assign an agent and click <strong>Run Agent</strong>, or @mention one in Comments.
                     </div>
                   ) : (
-                    runs.map((r) => (
-                      <div
-                        key={r.id}
-                        className="p-3.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs space-y-1.5"
-                      >
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center gap-2">
-                            <Play className="w-3.5 h-3.5 text-[var(--brand)]" />
-                            <span className="font-bold text-[var(--text-primary)]">
-                              {r.agent_name || r.provider}
-                            </span>
-                            <span className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[10px] uppercase font-bold">
-                              {r.kind}
-                            </span>
-                            <span className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 text-[10px] font-bold uppercase">
-                              {r.status}
-                            </span>
+                    runs.map((r) => {
+                      const isExpanded = expandedRunId === r.id
+                      return (
+                        <div
+                          key={r.id}
+                          className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs overflow-hidden"
+                        >
+                          <div
+                            onClick={() => setExpandedRunId(isExpanded ? '' : r.id)}
+                            className="p-3.5 space-y-1.5 cursor-pointer hover:bg-[var(--bg-subtle)]/50 transition"
+                          >
+                            <div className="flex items-center justify-between">
+                              <div className="flex items-center gap-2">
+                                <Play className={`w-3.5 h-3.5 ${r.status === 'running' ? 'text-emerald-500 animate-pulse' : 'text-[var(--brand)]'}`} />
+                                <span className="font-bold text-[var(--text-primary)]">
+                                  {r.agent_name || r.provider}
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[10px] uppercase font-bold">
+                                  {r.kind}
+                                </span>
+                                <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                  r.status === 'succeeded'
+                                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                                    : r.status === 'failed' || r.status === 'timed_out'
+                                      ? 'bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300'
+                                      : 'bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300'
+                                }`}>
+                                  {r.status}
+                                </span>
+                              </div>
+                              <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                                ${r.cost_usd.toFixed(3)} · {(r.tokens_in + r.tokens_out).toLocaleString()} tok
+                              </span>
+                            </div>
+                            <p className="text-[var(--text-secondary)] line-clamp-2">{r.prompt_summary}</p>
+                            {r.error_summary && (
+                              <p className="text-red-600 dark:text-red-400 font-mono text-[11px]">{r.error_summary}</p>
+                            )}
+                            <div className="flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+                              <span>
+                                Started {new Date(r.started_at).toLocaleString()}
+                                {r.cli_session_id ? ` · Session ${r.cli_session_id.slice(0, 10)}` : ''}
+                              </span>
+                              <span className="text-[var(--brand)] font-semibold">
+                                {isExpanded ? 'Hide Timeline' : 'View Live Events'}
+                              </span>
+                            </div>
                           </div>
-                          <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                            ${r.cost_usd.toFixed(3)} · {(r.tokens_in + r.tokens_out).toLocaleString()} tok
-                          </span>
+
+                          {isExpanded && (
+                            <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/60 p-3 space-y-1.5 max-h-64 overflow-y-auto font-mono text-[11px]">
+                              {runEventsQuery.isLoading ? (
+                                <div className="text-[var(--text-muted)]">Loading stream events...</div>
+                              ) : (runEventsQuery.data ?? []).length === 0 ? (
+                                <div className="text-[var(--text-muted)]">No structured events recorded yet.</div>
+                              ) : (
+                                (runEventsQuery.data ?? []).map((ev) => (
+                                  <div key={ev.id} className="flex items-start gap-2 py-0.5">
+                                    <span className="px-1.5 py-0.2 rounded bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[9px] uppercase font-bold shrink-0">
+                                      {ev.kind}
+                                    </span>
+                                    <span className="text-[var(--text-secondary)] break-all">
+                                      {String(
+                                        ev.payload?.tool_name
+                                          ? `${ev.payload.tool_name}(${ev.payload.tool_input ?? ''})`
+                                          : ev.payload?.text ?? ev.payload?.message ?? JSON.stringify(ev.payload),
+                                      )}
+                                    </span>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          )}
                         </div>
-                        <p className="text-[var(--text-secondary)] line-clamp-2">{r.prompt_summary}</p>
-                        <div className="text-[10px] text-[var(--text-muted)]">
-                          Started {new Date(r.started_at).toLocaleString()}
-                        </div>
-                      </div>
-                    ))
+                      )
+                    })
                   )}
                 </div>
               )}
@@ -638,15 +733,24 @@ export function IssueDetailModal({
                     <div key={h.id} className="flex items-center justify-between text-xs py-1.5 border-b border-[var(--border-subtle)]/60">
                       <div>
                         <span className="font-semibold text-[var(--text-primary)]">{h.actor_name}</span>{' '}
-                        <span className="text-[var(--text-muted)]">changed</span>{' '}
-                        <span className="font-mono font-semibold text-[var(--text-secondary)]">{h.field}</span>
-                        {h.old_value && (
+                        {h.field === 'created' ? (
                           <>
-                            {' '}
-                            <span className="line-through text-[var(--text-muted)]">{h.old_value}</span> →
+                            <span className="text-[var(--text-muted)]">created issue in</span>{' '}
+                            <span className="font-semibold text-[var(--brand)]">{h.new_value}</span>
                           </>
-                        )}{' '}
-                        <span className="font-semibold text-[var(--brand)]">{h.new_value || '(empty)'}</span>
+                        ) : (
+                          <>
+                            <span className="text-[var(--text-muted)]">changed</span>{' '}
+                            <span className="font-mono font-semibold text-[var(--text-secondary)]">{h.field}</span>
+                            {h.old_value && (
+                              <>
+                                {' '}
+                                <span className="line-through text-[var(--text-muted)]">{h.old_value}</span> →
+                              </>
+                            )}{' '}
+                            <span className="font-semibold text-[var(--brand)]">{h.new_value || '(empty)'}</span>
+                          </>
+                        )}
                       </div>
                       <span className="text-[10px] text-[var(--text-muted)]">
                         {new Date(h.created_at).toLocaleString()}
@@ -659,7 +763,7 @@ export function IssueDetailModal({
           </div>
 
           {/* RIGHT INSPECTOR: Classic Enterprise Jira Details Rail */}
-          <aside className="w-80 shrink-0 overflow-y-auto p-5 bg-[var(--bg-sidebar)] space-y-4 text-xs">
+          <aside className="w-[360px] shrink-0 overflow-y-auto p-5 bg-[var(--bg-sidebar)] space-y-4 text-xs">
             <div>
               <label className="block text-[11px] font-bold uppercase text-[var(--text-muted)] mb-1">Status</label>
               <select
@@ -822,9 +926,9 @@ export function IssueDetailModal({
 
 function InspectorRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="grid grid-cols-[110px_1fr] items-center gap-2">
+    <div className="grid grid-cols-[96px_1fr] items-center gap-2">
       <span className="text-[var(--text-muted)] font-medium">{label}</span>
-      <div>{children}</div>
+      <div className="min-w-0">{children}</div>
     </div>
   )
 }

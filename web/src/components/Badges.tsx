@@ -160,12 +160,15 @@ export function AgentAvatar({ agent, size = 'sm' }: { agent?: Agent; size?: 'xs'
       </span>
     )
   }
-  const initials = agent.name
+  const cleanName = agent.name.replace(/\([^)]*\)/g, '').trim()
+  const words = cleanName
     .split(/\s+/)
-    .map((w) => w[0])
-    .join('')
-    .slice(0, 2)
-    .toUpperCase()
+    .map((w) => w.replace(/[^A-Za-z0-9]/g, ''))
+    .filter(Boolean)
+  const initials =
+    words.length >= 2
+      ? (words[0][0] + words[1][0]).toUpperCase()
+      : (words[0] || agent.handle || 'AG').slice(0, 2).toUpperCase()
   const dotColor =
     agent.status === 'working'
       ? 'bg-emerald-500'
