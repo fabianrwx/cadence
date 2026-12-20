@@ -22,8 +22,10 @@ import (
 	"github.com/fabianrwx/cadence/internal/events"
 	"github.com/fabianrwx/cadence/internal/hostallow"
 	"github.com/fabianrwx/cadence/internal/mcp"
+	"github.com/fabianrwx/cadence/internal/orchestrator"
 	"github.com/fabianrwx/cadence/internal/preview"
 	"github.com/fabianrwx/cadence/internal/reconciler"
+	"github.com/fabianrwx/cadence/internal/runner"
 	"github.com/fabianrwx/cadence/internal/secret"
 	"github.com/fabianrwx/cadence/internal/service"
 	"github.com/fabianrwx/cadence/internal/store"
@@ -141,6 +143,16 @@ func runServe(args []string) error {
 	)
 	credBroker.StartCleanup(ctx, 2*time.Minute)
 
+	runMgr := runner.NewManager(st, bus, nil)
+	runMgr.SetBroker(credBroker)
+
+	baseURL := "http://" + *addr
+	if strings.HasPrefix(*addr, ":") {
+		baseURL = "http://127.0.0.1" + *addr
+	}
+	orch := orchestrator.New(st, bus, runMgr, nil, baseURL)
+	orch.Start(ctx)
+
 	spaFS, err := web.DistFS()
 	if err != nil {
 		return err
@@ -148,7 +160,9 @@ func runServe(args []string) error {
 	srv, err := api.NewServer(ctx, svc, spaFS, api.Config{
 		AuthMode:     api.AuthMode(*authMode),
 		CookieSecure: *cookieSecure,
+		Runs:         runMgr,
 		Reconciler:   rec,
+		Orchestrator: orch,
 		Previews:     prevMgr,
 		Broker:       credBroker,
 	})

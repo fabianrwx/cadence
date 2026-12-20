@@ -86,6 +86,18 @@ export function App() {
     queryFn: () => api.listAgents(activeKey!),
     enabled: Boolean(activeKey),
   })
+  const activeRunsQuery = useQuery({
+    queryKey: ['active-runs', activeKey],
+    queryFn: () => api.listActiveRuns(activeKey!),
+    enabled: Boolean(activeKey),
+  })
+  const advanceMut = useMutation({
+    mutationFn: () => api.advanceUnblocked(activeKey!),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['issues', activeKey] })
+      void qc.invalidateQueries({ queryKey: ['active-runs', activeKey] })
+    },
+  })
 
   const updateIssueMut = useMutation({
     mutationFn: ({ key, patch }: { key: string; patch: Record<string, unknown> }) =>
@@ -161,6 +173,22 @@ export function App() {
             >
               <Plus className="w-3.5 h-3.5" /> Create
             </button>
+          )}
+          {activeKey && (
+            <button
+              onClick={() => advanceMut.mutate()}
+              disabled={advanceMut.isPending}
+              title="Dispatch all unblocked Ready To-Do issues to top-ranked agents"
+              className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-semibold border border-[var(--border-subtle)] hover:border-[var(--brand)] text-[var(--text-secondary)] hover:text-[var(--brand)]"
+            >
+              Auto-Dispatch Ready
+            </button>
+          )}
+          {(activeRunsQuery.data?.length ?? 0) > 0 && (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 text-[11px] font-bold">
+              <span className="w-2 h-2 rounded-full bg-blue-600 animate-pulse" />
+              {activeRunsQuery.data!.length} Running
+            </span>
           )}
         </div>
 

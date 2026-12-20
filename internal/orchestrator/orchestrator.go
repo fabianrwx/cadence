@@ -1,0 +1,527 @@
+// Package orchestrator implements Cadence's closed-loop autonomous SDLC engine:
+//   1. Boot crash recovery + Heartbeat Stall Watchdog for hung runs
+//   2. Live @Agent comment & inline-diff directive execution (--resume)
+//   3. Automatic independent QA Reviewer dispatch when issues enter in_review
+//   4. Automatic Developer rework/heal resume after QA rejection or merge failure
+//   5. Learned-router automatic advancement of newly unblocked backlog stories
+//   6. Lead Architect Epic Decomposition briefed with ShapeDigest friction data
+package orchestrator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/fabianrwx/cadence/internal/domain"
+	"github.com/fabianrwx/cadence/internal/events"
+	"github.com/fabianrwx/cadence/internal/intelligence"
+	"github.com/fabianrwx/cadence/internal/runner"
+	"github.com/fabianrwx/cadence/internal/store"
+)
+
+// Orchestrator reacts to domain events on the EventBus to drive autonomous
+// multi-agent handoffs without blocking HTTP/MCP handlers.
+type Orchestrator struct {
+	store        *store.Store
+	bus          *events.Bus
+	runs         *runner.Manager
+	execRunner   runner.Runner
+	baseAPIURL   string
+	stallTimeout time.Duration
+
+	mu          sync.Mutex
+	decomposing map[string]bool // epicID -> active decomposition guard
+}
+
+func New(st *store.Store, bus *events.Bus, runs *runner.Manager, execRunner runner.Runner, baseAPIURL string) *Orchestrator {
+	if execRunner == nil {
+		execRunner = runner.NewLocalExecRunner()
+	}
+	return &Orchestrator{
+		store:        st,
+		bus:          bus,
+		runs:         runs,
+		execRunner:   execRunner,
+		baseAPIURL:   strings.TrimRight(baseAPIURL, "/"),
+		stallTimeout: 15 * time.Minute,
+		decomposing:  make(map[string]bool),
+	}
+}
+
+// Start recovers interrupted runs, launches the stall watchdog, and begins
+// subscribing to EventBus events for reactive SDLC orchestration.
+func (o *Orchestrator) Start(ctx context.Context) {
+	if n, err := o.store.RecoverInterruptedRuns(ctx); err == nil && n > 0 {
+		log.Printf("orchestrator: recovered %d interrupted agent run(s) on boot", n)
+	}
+
+	// Heartbeat Stall Watchdog.
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				o.CheckStalledRuns(ctx)
+			}
+		}
+	}()
+
+	// Reactive SDLC event loop.
+	evCh, unsub := o.bus.Subscribe("")
+	go func() {
+		defer unsub()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, ok := <-evCh:
+				if !ok {
+					return
+				}
+				o.handleEvent(ctx, ev)
+			}
+		}
+	}()
+}
+
+func (o *Orchestrator) handleEvent(ctx context.Context, ev events.Event) {
+	switch ev.Type {
+	case "run.queued":
+		// Queued @Agent comment directive from service.AddComment -> launch immediately!
+		if runRec, ok := ev.Payload.(store.AgentRun); ok && runRec.Kind == "directive" {
+			go o.dispatchQueuedDirective(ctx, runRec)
+		}
+
+	case "issue.updated":
+		iss, ok := ev.Payload.(store.Issue)
+		if !ok {
+			return
+		}
+		go o.reactToIssueUpdate(ctx, iss)
+	}
+}
+
+func (o *Orchestrator) dispatchQueuedDirective(ctx context.Context, queued store.AgentRun) {
+	proj, err := o.store.GetProjectByKeyOrID(ctx, queued.ProjectID)
+	if err != nil {
+		return
+	}
+	iss, err := o.store.GetIssue(ctx, proj.ID, queued.IssueID)
+	if err != nil {
+		return
+	}
+	if o.runs.HasActiveIssueRun(iss.ID) {
+		return
+	}
+
+	prompt := fmt.Sprintf(
+		"You received a direct @mention instruction on %s (%s):\n\n%s\n\n"+
+			"Inspect the worktree, apply any requested changes, run tests, commit if you edited files, and reply concisely.",
+		iss.Key, iss.Title, queued.PromptSummary,
+	)
+
+	_, err = o.runs.Dispatch(ctx, runner.DispatchInput{
+		ProjectKey:    proj.Key,
+		IssueKey:      iss.Key,
+		AgentID:       queued.AgentID,
+		ExistingRunID: queued.ID,
+		Kind:          "directive",
+		Prompt:        prompt,
+		BaseAPIURL:    o.baseAPIURL,
+		ResumeLast:    true,
+	})
+	if err != nil && !errors.Is(err, runner.ErrIssueBusy) {
+		log.Printf("orchestrator: directive dispatch %s failed: %v", iss.Key, err)
+	}
+}
+
+func (o *Orchestrator) reactToIssueUpdate(ctx context.Context, iss store.Issue) {
+	proj, err := o.store.GetProjectByKeyOrID(ctx, iss.ProjectID)
+	if err != nil || proj.AutonomyMode == domain.AutonomyManual {
+		return
+	}
+
+	switch iss.Status {
+	case domain.StatusInReview:
+		// Auto-dispatch independent QA Reviewer!
+		if o.runs.HasActiveIssueRun(iss.ID) {
+			return
+		}
+		o.dispatchQAReviewer(ctx, proj, iss)
+
+	case domain.StatusInProgress:
+		// Auto-resume Developer after QA rejection (review_rounds > 0) or post-merge heal failure!
+		if o.runs.HasActiveIssueRun(iss.ID) || iss.AssignedAgentID == "" {
+			return
+		}
+		if iss.ReviewRounds == 0 && !(iss.HealAttempts > 0 && iss.MergeState == domain.MergeFailed) {
+			return
+		}
+		o.dispatchReworkOrHeal(ctx, proj, iss)
+
+	case domain.StatusDone:
+		// Under full_auto, advance any newly unblocked ready todo issues!
+		if proj.AutonomyMode == domain.AutonomyFullAuto {
+			o.AdvanceUnblockedIssues(ctx, proj.ID)
+		}
+	}
+}
+
+func (o *Orchestrator) dispatchQAReviewer(ctx context.Context, proj store.Project, iss store.Issue) {
+	agents, err := o.store.ListAgents(ctx, proj.ID)
+	if err != nil {
+		return
+	}
+	var reviewer *store.Agent
+	for i := range agents {
+		a := &agents[i]
+		if !a.Enabled || a.Role != domain.RoleReviewer || a.ID == iss.AssignedAgentID {
+			continue
+		}
+		reviewer = a
+		break
+	}
+	if reviewer == nil {
+		return
+	}
+
+	prompt := fmt.Sprintf(
+		"You are conducting an independent QA Review of %s — %s.\n"+
+			"Branch: %s | Worktree: %s\n\n"+
+			"1. Inspect the diff against %s and verify every acceptance criterion.\n"+
+			"2. Run the automated test suite (%s).\n"+
+			"3. Call Cadence MCP tool `cadence_submit_qa_verdict` with issue_key=%s, reviewer_handle=%s, "+
+			"and verdict=PASS (if verified) or verdict=CHANGES_REQUESTED (with concrete file-and-line feedback).",
+		iss.Key, iss.Title, iss.BranchName, iss.WorktreePath, proj.DefaultBranch,
+		nonEmptyOr(proj.TestCommand, "project tests"), iss.Key, reviewer.Handle,
+	)
+
+	if _, err := o.runs.Dispatch(ctx, runner.DispatchInput{
+		ProjectKey: proj.Key,
+		IssueKey:   iss.Key,
+		AgentID:    reviewer.ID,
+		Kind:       "review",
+		Prompt:     prompt,
+		BaseAPIURL: o.baseAPIURL,
+	}); err != nil && !errors.Is(err, runner.ErrIssueBusy) && !errors.Is(err, runner.ErrMaxConcurrent) {
+		log.Printf("orchestrator: auto-QA dispatch %s failed: %v", iss.Key, err)
+	}
+}
+
+func (o *Orchestrator) dispatchReworkOrHeal(ctx context.Context, proj store.Project, iss store.Issue) {
+	// Fetch latest QA verdict or escalation comment so developer sees exact feedback.
+	comments, _ := o.store.ListComments(ctx, iss.ID)
+	latestFeedback := ""
+	for i := len(comments) - 1; i >= 0; i-- {
+		if comments[i].Kind == domain.CommentQAVerdict || comments[i].Kind == domain.CommentEscalation {
+			latestFeedback = comments[i].Body
+			break
+		}
+	}
+	if latestFeedback == "" {
+		return
+	}
+
+	kind := "implement"
+	if iss.MergeState == domain.MergeFailed {
+		kind = "heal"
+	}
+	prompt := fmt.Sprintf(
+		"%s (%s) returned for %s (QA rounds: %d, heal attempts: %d).\n\nLatest feedback:\n%s\n\n"+
+			"Address every point, run tests, commit your fixes on branch %s, and call `cadence_submit_for_review`.",
+		iss.Key, iss.Title, kind, iss.ReviewRounds, iss.HealAttempts, latestFeedback, iss.BranchName,
+	)
+
+	if _, err := o.runs.Dispatch(ctx, runner.DispatchInput{
+		ProjectKey: proj.Key,
+		IssueKey:   iss.Key,
+		AgentID:    iss.AssignedAgentID,
+		Kind:       kind,
+		Prompt:     prompt,
+		BaseAPIURL: o.baseAPIURL,
+		ResumeLast: true,
+	}); err != nil && !errors.Is(err, runner.ErrIssueBusy) && !errors.Is(err, runner.ErrMaxConcurrent) {
+		log.Printf("orchestrator: auto-rework dispatch %s failed: %v", iss.Key, err)
+	}
+}
+
+// AdvanceUnblockedIssues finds ready `todo` issues whose `blocks` dependencies
+// are all `done`, picks the highest clean-rate eligible developer via
+// intelligence.RankAgents, assigns if unassigned, and dispatches up to concurrency cap.
+func (o *Orchestrator) AdvanceUnblockedIssues(ctx context.Context, projectID string) int {
+	proj, err := o.store.GetProjectByKeyOrID(ctx, projectID)
+	if err != nil {
+		return 0
+	}
+	issues, err := o.store.ListIssues(ctx, proj.ID)
+	if err != nil {
+		return 0
+	}
+	deps, err := o.store.ListProjectDependencies(ctx, proj.ID)
+	if err != nil {
+		return 0
+	}
+	agents, err := o.store.ListAgents(ctx, proj.ID)
+	if err != nil {
+		return 0
+	}
+	outcomes, _ := o.store.ListStoryOutcomes(ctx, proj.ID)
+	report := intelligence.BuildReport(outcomes)
+
+	statusByID := make(map[string]domain.IssueStatus, len(issues))
+	for _, iss := range issues {
+		statusByID[iss.ID] = iss.Status
+	}
+
+	// Build blocker map: issueID -> has any unfinished blocker.
+	blocked := make(map[string]bool)
+	for _, d := range deps {
+		if d.LinkType != "blocks" {
+			continue
+		}
+		if statusByID[d.DependsOnIssueID] != domain.StatusDone {
+			blocked[d.IssueID] = true
+		}
+	}
+
+	var devs []store.Agent
+	for _, a := range agents {
+		if a.Enabled && (a.Role == domain.RoleDeveloper || a.Role == domain.RoleLead) {
+			devs = append(devs, a)
+		}
+	}
+
+	dispatched := 0
+	for _, iss := range issues {
+		if iss.Status != domain.StatusTodo || !iss.Ready || blocked[iss.ID] || o.runs.HasActiveIssueRun(iss.ID) {
+			continue
+		}
+		agentID := iss.AssignedAgentID
+		if agentID == "" && len(devs) > 0 {
+			// Filter by matching discipline first, then rank by observed clean rate!
+			var matched []store.Agent
+			for _, d := range devs {
+				if d.Discipline == iss.Discipline {
+					matched = append(matched, d)
+				}
+			}
+			pool := matched
+			if len(pool) == 0 {
+				pool = devs
+			}
+			ranked := intelligence.RankAgents(pool, string(iss.Discipline), report)
+			agentID = ranked[0].ID
+			iss.AssignedAgentID = agentID
+			iss.AssignedBy = "auto"
+			_, _ = o.store.UpdateIssue(ctx, iss, "")
+		}
+		if agentID == "" {
+			continue
+		}
+		_, err := o.runs.Dispatch(ctx, runner.DispatchInput{
+			ProjectKey: proj.Key,
+			IssueKey:   iss.Key,
+			AgentID:    agentID,
+			Kind:       "implement",
+			BaseAPIURL: o.baseAPIURL,
+		})
+		if errors.Is(err, runner.ErrMaxConcurrent) {
+			break
+		}
+		if err == nil {
+			dispatched++
+		}
+	}
+	return dispatched
+}
+
+// CheckStalledRuns cancels and escalates any active run whose heartbeat is
+// older than stallTimeout.
+func (o *Orchestrator) CheckStalledRuns(ctx context.Context) int {
+	running, err := o.store.ListRunningAgentRuns(ctx, "")
+	if err != nil {
+		return 0
+	}
+	cutoff := time.Now().UTC().Add(-o.stallTimeout)
+	stalled := 0
+	for _, r := range running {
+		hb, err := time.Parse(time.RFC3339Nano, r.HeartbeatAt)
+		if err != nil {
+			continue
+		}
+		if hb.Before(cutoff) {
+			_ = o.runs.Cancel(r.ID)
+			_ = o.store.FinishAgentRun(ctx, r.ID, "timed_out", 1, "heartbeat stall timeout exceeded", r.CLISessionID, r.TokensIn, r.TokensOut, r.CacheReadTokens, r.CostUSD)
+			if iss, err := o.store.GetIssue(ctx, r.ProjectID, r.IssueID); err == nil {
+				iss.Status = domain.StatusEscalated
+				iss.NeedsHuman = true
+				iss.HumanReason = fmt.Sprintf("Agent run stalled (no heartbeat for %s)", o.stallTimeout)
+				_, _ = o.store.UpdateIssue(ctx, iss, "")
+				o.bus.Publish(events.Event{Type: "issue.updated", ProjectID: r.ProjectID, EntityID: iss.ID, Payload: iss})
+			}
+			stalled++
+		}
+	}
+	return stalled
+}
+
+// DecomposeEpic dispatches the project's Lead Architect agent (briefed with
+// ShapeDigest friction notes and existing memories) to break an Epic into
+// ranked, dependency-linked vertical stories via Cadence MCP tools.
+func (o *Orchestrator) DecomposeEpic(ctx context.Context, projKeyOrID, epicID string) (string, error) {
+	proj, err := o.store.GetProjectByKeyOrID(ctx, projKeyOrID)
+	if err != nil {
+		return "", err
+	}
+	epics, err := o.store.ListEpics(ctx, proj.ID, proj.Key)
+	if err != nil {
+		return "", err
+	}
+	var ep *store.Epic
+	for i := range epics {
+		if epics[i].ID == epicID {
+			ep = &epics[i]
+			break
+		}
+	}
+	if ep == nil {
+		return "", store.ErrNotFound
+	}
+
+	o.mu.Lock()
+	if o.decomposing[ep.ID] {
+		o.mu.Unlock()
+		return "", errors.New("orchestrator: epic decomposition already in progress")
+	}
+	o.decomposing[ep.ID] = true
+	o.mu.Unlock()
+
+	agents, err := o.store.ListAgents(ctx, proj.ID)
+	if err != nil {
+		o.clearDecomposing(ep.ID)
+		return "", err
+	}
+	var lead *store.Agent
+	for i := range agents {
+		if agents[i].Enabled && agents[i].Role == domain.RoleLead {
+			lead = &agents[i]
+			break
+		}
+	}
+	if lead == nil {
+		for i := range agents {
+			if agents[i].Enabled {
+				lead = &agents[i]
+				break
+			}
+		}
+	}
+	if lead == nil {
+		o.clearDecomposing(ep.ID)
+		return "", errors.New("orchestrator: no enabled agent available for epic decomposition")
+	}
+
+	outcomes, _ := o.store.ListStoryOutcomes(ctx, proj.ID)
+	report := intelligence.BuildReport(outcomes)
+	memories, _ := o.store.ListEffectiveMemories(ctx, proj.ID, 10)
+
+	var b strings.Builder
+	if lead.SystemPrompt != "" {
+		b.WriteString(lead.SystemPrompt + "\n\n")
+	}
+	fmt.Fprintf(&b, "Decompose Epic %s (%s) in project %s (%s) into small, vertical, testable stories.\n", ep.Key, ep.Title, proj.Name, proj.Key)
+	fmt.Fprintf(&b, "Epic ID: %s\nDescription:\n%s\n\n", ep.ID, ep.Description)
+
+	// Phase 4 Fleet Intelligence: brief Lead on observed story-shape friction!
+	var friction []string
+	for _, s := range report.ByShape {
+		if s.FrictionNote != "" {
+			friction = append(friction, fmt.Sprintf("- Shape %q: %s", s.ShapeKey, s.FrictionNote))
+		}
+	}
+	if len(friction) > 0 {
+		b.WriteString("Observed Historical Friction (avoid high-friction shapes):\n")
+		b.WriteString(strings.Join(friction, "\n") + "\n\n")
+	}
+	if len(memories) > 0 {
+		b.WriteString("Repository Lessons:\n")
+		for _, m := range memories {
+			fmt.Fprintf(&b, "- [%s] %s\n", m.Category, m.Lesson)
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("Instructions:\n")
+	b.WriteString("1. Call `cadence_create_issue` with epic_id=" + ep.ID + " for each story (set explicit discipline, priority, story_points, and clear acceptance criteria).\n")
+	b.WriteString("2. Call `cadence_add_dependency` for any prerequisite edges between stories.\n")
+	b.WriteString("3. Keep each story small and single-area whenever possible.\n")
+
+	var mcpCfg string
+	if proj.RootDir != "" {
+		if _, err := os.Stat(filepath.Join(proj.RootDir, ".mcp.json")); err == nil {
+			mcpCfg = filepath.Join(proj.RootDir, ".mcp.json")
+		}
+	}
+
+	handle, err := o.execRunner.Start(context.Background(), runner.RunRequest{
+		ProjectID:     proj.ID,
+		ProjectKey:    proj.Key,
+		AgentID:       lead.ID,
+		AgentHandle:   lead.Handle,
+		Provider:      lead.Provider,
+		Model:         lead.Model,
+		CLICommand:    lead.CLICommand,
+		WorkDir:       proj.RootDir,
+		Prompt:        b.String(),
+		MCPConfigPath: mcpCfg,
+		Timeout:       10 * time.Minute,
+	})
+	if err != nil {
+		o.clearDecomposing(ep.ID)
+		return "", err
+	}
+
+	o.bus.Publish(events.Event{
+		Type:      "epic.decompose.started",
+		ProjectID: proj.ID,
+		EntityID:  ep.ID,
+		Payload:   map[string]string{"epic_key": ep.Key, "agent": lead.Name},
+	})
+
+	go func() {
+		defer o.clearDecomposing(ep.ID)
+		for range handle.Events() {
+			// Drain stream until completion.
+		}
+		res := handle.Wait()
+		o.bus.Publish(events.Event{
+			Type:      "epic.decompose.finished",
+			ProjectID: proj.ID,
+			EntityID:  ep.ID,
+			Payload:   map[string]any{"epic_key": ep.Key, "exit_code": res.ExitCode, "error": res.ErrorSummary},
+		})
+	}()
+
+	return lead.Name, nil
+}
+
+func (o *Orchestrator) clearDecomposing(epicID string) {
+	o.mu.Lock()
+	delete(o.decomposing, epicID)
+	o.mu.Unlock()
+}
+
+func nonEmptyOr(v, fallback string) string {
+	if strings.TrimSpace(v) != "" {
+		return v
+	}
+	return fallback
+}

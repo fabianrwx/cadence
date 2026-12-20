@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/fabianrwx/cadence/internal/broker"
+	"github.com/fabianrwx/cadence/internal/orchestrator"
 	"github.com/fabianrwx/cadence/internal/preview"
 	"github.com/fabianrwx/cadence/internal/reconciler"
+	"github.com/fabianrwx/cadence/internal/runner"
 	"github.com/fabianrwx/cadence/internal/store"
 )
 
@@ -35,7 +37,9 @@ type Config struct {
 	AuthMode     AuthMode
 	CookieSecure bool
 	SessionTTL   time.Duration
+	Runs         *runner.Manager
 	Reconciler   *reconciler.Reconciler
+	Orchestrator *orchestrator.Orchestrator
 	Previews     *preview.Manager
 	Broker       *broker.Broker
 }

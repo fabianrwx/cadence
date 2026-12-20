@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { GitBranch, GitPullRequest, Plus, Trash2 } from 'lucide-react'
+import { GitBranch, GitPullRequest, Plus, Sparkles, Trash2 } from 'lucide-react'
 import { api } from '../api'
 import type { Epic } from '../types'
 import { StatusLozenge } from './Badges'
@@ -22,6 +22,16 @@ export function EpicsDagView({
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
   const [color, setColor] = useState(EPIC_COLORS[0])
+  const [statusBanner, setStatusBanner] = useState('')
+
+  const decomposeMut = useMutation({
+    mutationFn: (epicId: string) => api.decomposeEpic(projectKey, epicId),
+    onSuccess: (res) => {
+      setStatusBanner(`${res.agent} is breaking down this Epic into ranked, dependency-linked stories...`)
+      setTimeout(() => setStatusBanner(''), 6000)
+    },
+    onError: (err: Error) => setStatusBanner(`Decomposition failed: ${err.message}`),
+  })
 
   const dagQuery = useQuery({
     queryKey: ['dag', projectKey, selectedEpicId],
@@ -90,6 +100,12 @@ export function EpicsDagView({
           <Plus className="w-3.5 h-3.5" /> New Epic
         </button>
       </div>
+
+      {statusBanner && (
+        <div className="p-3 rounded-md border border-[var(--brand)]/40 bg-[var(--brand-soft)]/30 text-xs font-medium text-[var(--text-primary)]">
+          {statusBanner}
+        </div>
+      )}
 
       {showNew && (
         <form
@@ -191,6 +207,19 @@ export function EpicsDagView({
                   <GitBranch className="w-3 h-3 shrink-0" />
                   <span className="truncate">{ep.integration_branch}</span>
                 </span>
+                {ep.status === 'open' && (
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      decomposeMut.mutate(ep.id)
+                    }}
+                    disabled={decomposeMut.isPending}
+                    title="Dispatch Lead Architect to create vertical stories & dependencies for this Epic"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--brand)]/40 bg-[var(--brand-soft)]/40 text-[var(--brand)] font-semibold hover:bg-[var(--brand-soft)] shrink-0"
+                  >
+                    <Sparkles className="w-3 h-3" /> Break Down
+                  </button>
+                )}
                 {ep.pr_url && (
                   <a
                     href={ep.pr_url}

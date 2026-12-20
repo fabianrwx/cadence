@@ -16,6 +16,7 @@ import (
 	"github.com/fabianrwx/cadence/internal/broker"
 	"github.com/fabianrwx/cadence/internal/intelligence"
 	"github.com/fabianrwx/cadence/internal/mcp"
+	"github.com/fabianrwx/cadence/internal/orchestrator"
 	"github.com/fabianrwx/cadence/internal/preview"
 	"github.com/fabianrwx/cadence/internal/reconciler"
 	"github.com/fabianrwx/cadence/internal/runner"
@@ -34,6 +35,7 @@ type Server struct {
 	runs       *runner.Manager
 	mcpSrv     *mcp.Server
 	reconciler *reconciler.Reconciler
+	orch       *orchestrator.Orchestrator
 	previews   *preview.Manager
 	broker     *broker.Broker
 	cfg        Config
@@ -53,9 +55,20 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	if cfg.SessionTTL <= 0 {
 		cfg.SessionTTL = 7 * 24 * time.Hour
 	}
+	runMgr := cfg.Runs
+	if runMgr == nil {
+		runMgr = runner.NewManager(svc.Store(), svc.Bus(), nil)
+	}
+	if cfg.Broker != nil {
+		runMgr.SetBroker(cfg.Broker)
+	}
 	rec := cfg.Reconciler
 	if rec == nil {
 		rec = reconciler.New(svc.Store(), svc.Bus(), nil)
+	}
+	orch := cfg.Orchestrator
+	if orch == nil {
+		orch = orchestrator.New(svc.Store(), svc.Bus(), runMgr, nil, "")
 	}
 	prev := cfg.Previews
 	if prev == nil {
@@ -64,9 +77,10 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 
 	s := &Server{
 		svc:        svc,
-		runs:       runner.NewManager(svc.Store(), svc.Bus(), nil),
+		runs:       runMgr,
 		mcpSrv:     mcp.NewServer(svc),
 		reconciler: rec,
+		orch:       orch,
 		previews:   prev,
 		broker:     cfg.Broker,
 		cfg:        cfg,
@@ -134,10 +148,13 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	apiMux.HandleFunc("POST /api/projects/{key}/issues/{issueKey}/annotations", s.handleCreateAnnotation)
 	apiMux.HandleFunc("PATCH /api/projects/{key}/issues/{issueKey}/annotations/{annId}", s.handleResolveAnnotation)
 	apiMux.HandleFunc("DELETE /api/projects/{key}/issues/{issueKey}/annotations/{annId}", s.handleDeleteAnnotation)
+	apiMux.HandleFunc("GET /api/projects/{key}/runs/active", s.handleListActiveRuns)
 	apiMux.HandleFunc("GET /api/projects/{key}/runs/{runId}/events", s.handleListRunEvents)
 	apiMux.HandleFunc("POST /api/projects/{key}/runs/{runId}/cancel", s.handleCancelRun)
 	apiMux.HandleFunc("POST /api/projects/{key}/merge-queue/kick", s.handleKickMergeQueue)
+	apiMux.HandleFunc("POST /api/projects/{key}/orchestrator/advance", s.handleAdvanceUnblocked)
 	apiMux.HandleFunc("POST /api/projects/{key}/epics/{epicId}/finalize", s.handleFinalizeEpic)
+	apiMux.HandleFunc("POST /api/projects/{key}/epics/{epicId}/decompose", s.handleDecomposeEpic)
 	apiMux.HandleFunc("GET /api/projects/{key}/outcomes", s.handleListOutcomes)
 	apiMux.HandleFunc("GET /api/projects/{key}/insights", s.handleGetInsights)
 	apiMux.HandleFunc("GET /api/projects/{key}/memories", s.handleListMemories)
@@ -874,6 +891,39 @@ func (s *Server) handleKickMergeQueue(w http.ResponseWriter, r *http.Request) {
 	}
 	s.reconciler.Kick(proj.ID)
 	writeJSON(w, http.StatusAccepted, map[string]bool{"kicked": true})
+}
+
+func (s *Server) handleListActiveRuns(w http.ResponseWriter, r *http.Request) {
+	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	list, err := s.svc.Store().ListRunningAgentRuns(r.Context(), proj.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleAdvanceUnblocked(w http.ResponseWriter, r *http.Request) {
+	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	count := s.orch.AdvanceUnblockedIssues(r.Context(), proj.ID)
+	writeJSON(w, http.StatusOK, map[string]int{"dispatched": count})
+}
+
+func (s *Server) handleDecomposeEpic(w http.ResponseWriter, r *http.Request) {
+	agentName, err := s.orch.DecomposeEpic(r.Context(), r.PathValue("key"), r.PathValue("epicId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "decomposing", "agent": agentName})
 }
 
 func (s *Server) handleFinalizeEpic(w http.ResponseWriter, r *http.Request) {

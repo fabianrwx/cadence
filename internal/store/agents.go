@@ -233,6 +233,25 @@ func (s *Store) TouchAgentRunHeartbeat(ctx context.Context, runID, sessionID str
 	return err
 }
 
+func (s *Store) StartQueuedAgentRun(ctx context.Context, runID, workDir, sessionID string) error {
+	now := nowUTC()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE agent_runs SET
+			status = 'running', worktree_path = ?,
+			cli_session_id = CASE WHEN ? != '' THEN ? ELSE cli_session_id END,
+			started_at = ?, heartbeat_at = ?
+		WHERE id = ? AND status = 'queued'`,
+		workDir, sessionID, sessionID, now, now, runID,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) FinishAgentRun(ctx context.Context, runID, status string, exitCode int, errSummary, sessionID string, tokensIn, tokensOut, cacheRead int64, costUSD float64) error {
 	now := nowUTC()
 	_, err := s.db.ExecContext(ctx, `
@@ -252,6 +271,68 @@ func (s *Store) SumProjectSpendUSD(ctx context.Context, projectID string) (float
 	var total float64
 	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(cost_usd), 0) FROM issues WHERE project_id = ?`, projectID).Scan(&total)
 	return total, err
+}
+
+// RecoverInterruptedRuns marks any agent_runs left in 'running' across a crash
+// as failed and resets 'working' agents back to 'idle'.
+func (s *Store) RecoverInterruptedRuns(ctx context.Context) (int64, error) {
+	now := nowUTC()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE agent_runs SET status = 'failed', error_summary = 'interrupted by server restart', finished_at = ?
+		WHERE status = 'running'`, now,
+	)
+	if err != nil {
+		return 0, err
+	}
+	_, _ = s.db.ExecContext(ctx, `UPDATE agents SET status = 'idle', updated_at = ? WHERE status = 'working'`, now)
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// ListRunningAgentRuns returns all currently running runs across projects (for watchdog & UI status).
+func (s *Store) ListRunningAgentRuns(ctx context.Context, projectID string) ([]AgentRun, error) {
+	var rows *sql.Rows
+	var err error
+	if projectID == "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT r.id, r.project_id, r.issue_id, COALESCE(r.agent_id, ''), COALESCE(a.name, ''),
+			       r.kind, r.status, r.provider, r.model, r.cli_session_id, r.worktree_path,
+			       r.prompt_summary, r.exit_code, r.error_summary,
+			       r.tokens_in, r.tokens_out, r.cache_read_tokens, r.cost_usd,
+			       r.started_at, r.heartbeat_at, r.finished_at
+			FROM agent_runs r
+			LEFT JOIN agents a ON a.id = r.agent_id
+			WHERE r.status = 'running' ORDER BY r.started_at ASC`)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT r.id, r.project_id, r.issue_id, COALESCE(r.agent_id, ''), COALESCE(a.name, ''),
+			       r.kind, r.status, r.provider, r.model, r.cli_session_id, r.worktree_path,
+			       r.prompt_summary, r.exit_code, r.error_summary,
+			       r.tokens_in, r.tokens_out, r.cache_read_tokens, r.cost_usd,
+			       r.started_at, r.heartbeat_at, r.finished_at
+			FROM agent_runs r
+			LEFT JOIN agents a ON a.id = r.agent_id
+			WHERE r.project_id = ? AND r.status = 'running' ORDER BY r.started_at ASC`, projectID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]AgentRun, 0)
+	for rows.Next() {
+		var r AgentRun
+		if err := rows.Scan(
+			&r.ID, &r.ProjectID, &r.IssueID, &r.AgentID, &r.AgentName,
+			&r.Kind, &r.Status, &r.Provider, &r.Model, &r.CLISessionID, &r.WorktreePath,
+			&r.PromptSummary, &r.ExitCode, &r.ErrorSummary,
+			&r.TokensIn, &r.TokensOut, &r.CacheReadTokens, &r.CostUSD,
+			&r.StartedAt, &r.HeartbeatAt, &r.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // Memory represents a durable project or cross-project engineering lesson.

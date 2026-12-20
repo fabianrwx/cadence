@@ -12,8 +12,11 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/fabianrwx/cadence/internal/broker"
 	"github.com/fabianrwx/cadence/internal/domain"
 	"github.com/fabianrwx/cadence/internal/events"
+	"github.com/fabianrwx/cadence/internal/hostallow"
+	"github.com/fabianrwx/cadence/internal/mcp"
 	"github.com/fabianrwx/cadence/internal/store"
 	"github.com/fabianrwx/cadence/internal/vcs"
 )
@@ -22,31 +25,37 @@ var (
 	ErrMaxConcurrent = errors.New("runner: project max concurrent runs reached")
 	ErrBudgetCap     = errors.New("runner: budget cap reached")
 	ErrRunNotActive  = errors.New("runner: run is not currently active")
+	ErrIssueBusy     = errors.New("runner: issue already has an active run")
 )
 
-// DispatchInput requests launching an agent on an issue.
+// DispatchInput requests launching an agent on an issue (or epic decomposition
+// when IssueKey is empty and WorkDirOverride + Prompt are supplied).
 type DispatchInput struct {
-	ProjectKey  string
-	IssueKey    string
-	AgentID     string // optional; falls back to issue.AssignedAgentID
-	Kind        string // "implement" | "review" | "heal" | "directive"
-	Prompt      string // optional custom directive; otherwise built from issue spec
-	BaseAPIURL  string // loopback URL passed to agent env for MCP/REST callbacks
-	ResumeLast  bool
+	ProjectKey      string
+	IssueKey        string
+	AgentID         string // optional; falls back to issue.AssignedAgentID
+	ExistingRunID   string // optional; transitions a queued directive run to running instead of inserting a duplicate
+	Kind            string // "implement" | "review" | "heal" | "directive" | "plan"
+	Prompt          string // optional custom directive; otherwise built from issue spec
+	BaseAPIURL      string // loopback URL passed to agent env for MCP/broker callbacks
+	WorkDirOverride string // used for epic-level planning runs
+	ResumeLast      bool
 }
 
 // Manager coordinates active headless agent subprocesses, enforces per-project
-// concurrency limits and real USD budget circuit breakers, persists structured
-// RunEvents, and broadcasts live updates over the SSE EventBus.
+// concurrency limits and real USD budget circuit breakers, mints per-run Git
+// broker capabilities, persists structured RunEvents, and broadcasts SSE updates.
 type Manager struct {
 	store  *store.Store
 	bus    *events.Bus
 	runner Runner
+	broker *broker.Broker
 
-	mu      sync.Mutex
-	active  map[string]RunHandle // runID -> handle
-	byProj  map[string]int       // projectID -> active count
-	timeout time.Duration
+	mu        sync.Mutex
+	active    map[string]RunHandle // runID -> handle
+	byIssue   map[string]string    // issueID -> active runID
+	byProj    map[string]int       // projectID -> active count
+	timeout   time.Duration
 }
 
 func NewManager(st *store.Store, bus *events.Bus, r Runner) *Manager {
@@ -58,9 +67,26 @@ func NewManager(st *store.Store, bus *events.Bus, r Runner) *Manager {
 		bus:     bus,
 		runner:  r,
 		active:  make(map[string]RunHandle),
+		byIssue: make(map[string]string),
 		byProj:  make(map[string]int),
 		timeout: 30 * time.Minute,
 	}
+}
+
+// SetBroker attaches the capability-scoped Git credential broker so Dispatch
+// mints per-run CADENCE_GIT_CAPABILITY tokens automatically for private repos.
+func (m *Manager) SetBroker(b *broker.Broker) {
+	m.mu.Lock()
+	m.broker = b
+	m.mu.Unlock()
+}
+
+// HasActiveIssueRun reports whether issueID currently has a live agent process.
+func (m *Manager) HasActiveIssueRun(issueID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.byIssue[issueID]
+	return ok
 }
 
 // ActiveRunIDs returns currently executing run IDs.
@@ -120,17 +146,24 @@ func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRu
 		return store.AgentRun{}, fmt.Errorf("runner: agent @%s is disabled", ag.Handle)
 	}
 
-	// Concurrency guard.
+	// Concurrency & single-active-run-per-issue guard.
 	m.mu.Lock()
+	if _, busy := m.byIssue[iss.ID]; busy {
+		m.mu.Unlock()
+		return store.AgentRun{}, fmt.Errorf("%w: %s", ErrIssueBusy, iss.Key)
+	}
 	if proj.MaxConcurrentRuns > 0 && m.byProj[proj.ID] >= proj.MaxConcurrentRuns {
 		m.mu.Unlock()
 		return store.AgentRun{}, fmt.Errorf("%w (%d/%d)", ErrMaxConcurrent, m.byProj[proj.ID], proj.MaxConcurrentRuns)
 	}
 	m.byProj[proj.ID]++
+	m.byIssue[iss.ID] = "starting"
+	credBroker := m.broker
 	m.mu.Unlock()
 
 	releaseSlot := func() {
 		m.mu.Lock()
+		delete(m.byIssue, iss.ID)
 		m.byProj[proj.ID]--
 		if m.byProj[proj.ID] <= 0 {
 			delete(m.byProj, proj.ID)
@@ -197,24 +230,48 @@ func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRu
 		prompt = buildIssuePrompt(proj, iss, *ag, kind, memories)
 	}
 
-	runID := uuid.NewString()
-	runRec, err := m.store.CreateAgentRun(ctx, store.AgentRun{
-		ID:            runID,
-		ProjectID:     proj.ID,
-		IssueID:       iss.ID,
-		AgentID:       ag.ID,
-		AgentName:     ag.Name,
-		Kind:          kind,
-		Status:        "running",
-		Provider:      ag.Provider,
-		Model:         ag.Model,
-		CLISessionID:  resumeID,
-		WorktreePath:  workDir,
-		PromptSummary: truncate(prompt, 300),
-	})
-	if err != nil {
-		releaseSlot()
-		return store.AgentRun{}, err
+	runID := in.ExistingRunID
+	var runRec store.AgentRun
+	if runID != "" {
+		if err := m.store.StartQueuedAgentRun(ctx, runID, workDir, resumeID); err == nil {
+			runRec = store.AgentRun{
+				ID:            runID,
+				ProjectID:     proj.ID,
+				IssueID:       iss.ID,
+				AgentID:       ag.ID,
+				AgentName:     ag.Name,
+				Kind:          kind,
+				Status:        "running",
+				Provider:      ag.Provider,
+				Model:         ag.Model,
+				CLISessionID:  resumeID,
+				WorktreePath:  workDir,
+				PromptSummary: truncate(prompt, 300),
+			}
+		} else {
+			runID = ""
+		}
+	}
+	if runID == "" {
+		runID = uuid.NewString()
+		runRec, err = m.store.CreateAgentRun(ctx, store.AgentRun{
+			ID:            runID,
+			ProjectID:     proj.ID,
+			IssueID:       iss.ID,
+			AgentID:       ag.ID,
+			AgentName:     ag.Name,
+			Kind:          kind,
+			Status:        "running",
+			Provider:      ag.Provider,
+			Model:         ag.Model,
+			CLISessionID:  resumeID,
+			WorktreePath:  workDir,
+			PromptSummary: truncate(prompt, 300),
+		})
+		if err != nil {
+			releaseSlot()
+			return store.AgentRun{}, err
+		}
 	}
 
 	extraEnv := []string{
@@ -225,6 +282,19 @@ func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRu
 	}
 	if in.BaseAPIURL != "" {
 		extraEnv = append(extraEnv, "CADENCE_API_URL="+in.BaseAPIURL)
+	}
+
+	// Mint per-run capability-scoped Git credential token when repo has stored credentials.
+	if credBroker != nil && proj.HasGitCredential && proj.RepoURL != "" && in.BaseAPIURL != "" {
+		if host := hostallow.HostFromRepoURL(proj.RepoURL); host != "" && hostallow.Contains(proj.AllowedHosts, host) {
+			if capTok, capErr := credBroker.Mint(proj.ID, iss.ID, ag.Handle, host, broker.DefaultTTL, broker.DefaultMaxUses); capErr == nil {
+				extraEnv = append(extraEnv, "CADENCE_GIT_CAPABILITY="+capTok)
+				if proj.RootDir != "" {
+					brokerURL := strings.TrimRight(in.BaseAPIURL, "/") + "/internal/git-credential"
+					_ = vcs.ConfigureCredentialHelper(ctx, proj.RootDir, proj.RepoURL, brokerURL, mcp.CadenceCommand(), proj.AllowedHosts)
+				}
+			}
+		}
 	}
 
 	var mcpCfg string
@@ -261,6 +331,7 @@ func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRu
 
 	m.mu.Lock()
 	m.active[runID] = handle
+	m.byIssue[iss.ID] = runID
 	m.mu.Unlock()
 
 	// Mark agent working + move issue to in_progress if starting from backlog/todo.

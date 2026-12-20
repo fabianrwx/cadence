@@ -129,8 +129,18 @@ export const api = {
 
   kickMergeQueue: (key: string) =>
     request<{ kicked: boolean }>(`/api/projects/${key}/merge-queue/kick`, { method: 'POST' }),
+  advanceUnblocked: (key: string) =>
+    request<{ dispatched: number }>(`/api/projects/${key}/orchestrator/advance`, { method: 'POST' }),
+  listActiveRuns: (key: string) =>
+    request<Array<{ id: string; issue_id: string; agent_name: string; kind: string; status: string }>>(
+      `/api/projects/${key}/runs/active`,
+    ),
   finalizeEpic: (key: string, epicId: string) =>
     request<{ ok: boolean }>(`/api/projects/${key}/epics/${epicId}/finalize`, { method: 'POST' }),
+  decomposeEpic: (key: string, epicId: string) =>
+    request<{ status: string; agent: string }>(`/api/projects/${key}/epics/${epicId}/decompose`, {
+      method: 'POST',
+    }),
 
   listAgents: (key: string) => request<Agent[]>(`/api/projects/${key}/agents`),
   listAgentPresets: () => request<AgentPreset[]>('/api/presets/agents'),
@@ -202,8 +212,16 @@ export function useProjectEvents(projectKey: string | undefined) {
     es.addEventListener('dependency.added', refreshIssues)
     es.addEventListener('comment.created', refreshIssues)
     es.addEventListener('run.queued', refreshIssues)
-    es.addEventListener('run.started', refreshIssues)
-    es.addEventListener('run.finished', refreshIssues)
+    es.addEventListener('run.started', () => {
+      refreshIssues()
+      void qc.invalidateQueries({ queryKey: ['active-runs', projectKey] })
+    })
+    es.addEventListener('run.finished', () => {
+      refreshIssues()
+      void qc.invalidateQueries({ queryKey: ['active-runs', projectKey] })
+    })
+    es.addEventListener('epic.decompose.started', refreshIssues)
+    es.addEventListener('epic.decompose.finished', refreshIssues)
     es.addEventListener('run.event', () => {
       void qc.invalidateQueries({ queryKey: ['run-events', projectKey] })
       void qc.invalidateQueries({ queryKey: ['issue-detail', projectKey] })

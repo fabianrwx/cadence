@@ -294,3 +294,25 @@ func ListWorktrees(ctx context.Context, repoDir string) ([]WorktreeInfo, error) 
 	}
 	return list, nil
 }
+
+// ConfigureCredentialHelper installs a host-scoped git credential helper using
+// the resolved durable cadence executable path (never hardcoding "!shepherd" or
+// assuming cadence is on PATH). Refuses unapproved hosts fail-closed.
+func ConfigureCredentialHelper(ctx context.Context, dir, repoURL, brokerURL, cadenceBin string, allowedHosts []string) error {
+	host := hostallow.HostFromRepoURL(repoURL)
+	if dir == "" || host == "" || brokerURL == "" {
+		return nil
+	}
+	if !hostallow.Contains(allowedHosts, host) {
+		return fmt.Errorf("vcs: refusing to install credential helper for %s: host not in allowed hosts", host)
+	}
+	if strings.TrimSpace(cadenceBin) == "" {
+		cadenceBin = "cadence"
+	}
+	_, _ = RunGit(ctx, dir, "config", "--local", "--unset-all", "credential."+host+".helper")
+	helper := fmt.Sprintf("!%q git-credential --url %q --host %q", cadenceBin, brokerURL, host)
+	if _, err := RunGit(ctx, dir, "config", "--local", "--add", "credential."+host+".helper", helper); err != nil {
+		return fmt.Errorf("vcs: install credential helper for %s: %w", host, err)
+	}
+	return nil
+}
