@@ -61,7 +61,21 @@ func runSelfTest(args []string) error {
 			return fmt.Errorf("self-test FAILED on project %s (%s): %w", p.Key, p.ID, err)
 		}
 	}
-	fmt.Printf("Credential self-test OK (key_id=%s, verified=%d project credential(s))\n", secret.KeyID(key), checked)
+	provCreds, err := st.ListProviderCredentials(ctx)
+	if err != nil {
+		return err
+	}
+	provChecked := 0
+	for _, c := range provCreds {
+		if c.CredentialEncrypted == "" {
+			continue
+		}
+		provChecked++
+		if _, err := secret.Decrypt(c.CredentialEncrypted, key); err != nil {
+			return fmt.Errorf("self-test FAILED on provider key %s: %w", c.EnvVar, err)
+		}
+	}
+	fmt.Printf("Credential self-test OK (key_id=%s, verified=%d project credential(s), %d provider key(s))\n", secret.KeyID(key), checked, provChecked)
 	return nil
 }
 

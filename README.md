@@ -1,6 +1,18 @@
 # Cadence
 
-**Enterprise Jira-style Agentic Software Factory** — a single static Go binary with an embedded React + TypeScript + Tailwind UI where autonomous CLI coding agents (**Claude Code**, **Agy / Gemini**, **Codex**, or custom CLIs) execute the complete engineering lifecycle inside isolated Git worktrees.
+**Enterprise Jira-style Agentic Software Factory** — a single static Go binary with an embedded React + TypeScript + Tailwind UI where autonomous CLI coding agents (**Claude Code**, **Gemini CLI**, **OpenAI Codex**, **Pi**, **Antigravity `agy`**, or custom CLIs) execute the complete engineering lifecycle inside isolated Git worktrees.
+
+---
+
+## Documentation Manual
+
+| Guide | What It Covers |
+|---|---|
+| **[Getting Started & Initial Setup](docs/getting-started.md)** | Local solo install, Docker/container deployment, 2-step First-Run Onboarding (one-time startup token + Agent Runtimes), single-use team invite links, and cloning/syncing remote Git repos. |
+| **[Agents, Runtimes & MCP Manual](docs/agents-and-runtimes.md)** | Persistent `/data/tools` CLI installer, container env vars vs. encrypted API key vault, least-privilege key scoping, starter fleet presets, `@agent` directing, and all 12 MCP SDLC tools. |
+| **[Operations & Configuration Reference](docs/operations-and-configuration.md)** | Full environment variable reference, CLI subcommands, `/data` directory layout, autonomy modes, `.worktrees/_integration` merge queue, live previews, backups, and atomic key rotation. |
+| **[Security Threat Model](SECURITY_THREAT_MODEL.md)** | Threat invariants (T1–T11) mapped 1:1 to executable `-race` regression tests. |
+| **[Engineering Operating Manual](AGENTS.md)** | Architecture invariants and the mandatory Analyze → Build → Harden → Test quality gate. |
 
 ---
 
@@ -32,59 +44,80 @@
 ## Key Capabilities
 
 - **Enterprise Jira Ergonomics (Light & Dark Mode):** Drag-and-drop Kanban Board with interactive Epic/Agent swimlanes, Backlog with Epics drawer, All Issues filterable/sortable table with bulk actions, full Issue Detail view (inline Markdown spec, checkable Acceptance Criteria, Subtasks, Linked Issues, History audit trail), `Cmd+K` Command Palette, and live SSE push (zero polling loops).
+- **Zero-Friction Onboarding & Repository Cloning:**
+  - **2-Step First-Run Setup (`--auth team`):** Prints a 256-bit one-time admin setup token to container/terminal logs (eliminating open-setup race conditions), then walks admins through installing coding CLIs into persistent `<data-dir>/tools` and configuring provider API keys (via container env vars or AES-256-GCM encrypted vault).
+  - **Single-Use Team Invite Links:** Admins generate expiring `/invite/<token>` links from the **Team** modal so teammates register their own credentials without plaintext passwords in env vars.
+  - **Local or Remote Git Cloning + Sync:** Create projects from an existing local checkout or clone directly from an HTTPS Git URL into managed `<data-dir>/repos/<key>` (with optional encrypted PAT, fail-closed host allowlisting, auto-detected default branch, and one-click **Sync from Remote**).
 - **Human-Equivalent `@Agent` Directing:** Tag `@marcus-backend` or `@elena-frontend` inside any issue comment or inline diff line to immediately wake/resume (`--resume`) that agent inside the issue's Git worktree.
 - **Closed-Loop Autonomous SDLC:**
   - **Lead Architect Decomposition:** One-click **Break Down** dispatches `@aria-lead` (briefed with historical story-shape friction) to create vertical, dependency-linked stories.
-  - **Native Headless Runners (Zero Herdr):** Direct subprocess execution with `cmd.Dir = worktree`, `Setpgid` process-group kill, scrubbed env, live structured `run_events`, exact token & USD spend rollup, and real budget circuit breakers.
+  - **Native Headless Runners (Zero Herdr):** Direct subprocess execution for `claude`, `gemini`, `codex`, `pi`, `agy`, or custom CLIs with `cmd.Dir = worktree`, `Setpgid` process-group kill, scrubbed env, least-privilege per-provider API key injection, live structured `run_events`, exact token & USD spend rollup, and real budget circuit breakers.
   - **Approval ≠ Completion:** Independent QA Reviewers verify diffs & tests (`cadence_submit_qa_verdict`); `PASS` enqueues a durable merge rather than marking unmerged code done.
   - **Dedicated `.worktrees/_integration` Merge Queue:** Per-project async workers run pre/post-merge tests, atomically advance target refs via `git update-ref`, record verified `merged_sha`, auto-heal failures, and consolidate completed Epics into **one GitHub PR** with live merge-state sync.
   - **Inline Diff Review & Live Previews:** Per-file structured Diff Viewer with line-level comments + race-free ephemeral Preview Server (`$PORT` injected) with viewport toggles and persisted visual review pins.
 - **Fleet Intelligence & Living Memory:** Measures **first-pass clean rate**, cost per clean story, story-shape friction digests, learned agent ranking, and recurrence-pruned project/global lessons.
-- **Hardened Security by Default:** Local-first (`--auth local`) or multi-user team (`--auth team` Argon2id + HttpOnly/SameSite/Secure sessions + per-IP login rate limit + same-origin check + strict CSP), versioned AES-256-GCM at-rest encryption (`rotate-key`, `self-test`), fail-closed HTTPS host allowlist, capability-scoped Git credential broker (`cadence git-credential`), online `VACUUM INTO` backups, and a 1:1 `TestAdversarial_*` threat-model suite (`SECURITY_THREAT_MODEL.md`).
+- **Hardened Security by Default:** Local-first (`--auth local`) or multi-user team (`--auth team` Argon2id + `HttpOnly`/`SameSite`/`Secure` sessions + per-IP rate limit + same-origin CSRF check + strict CSP), versioned AES-256-GCM encryption (`rotate-key`, `self-test`), fail-closed HTTPS host allowlist, capability-scoped Git credential broker (`cadence git-credential`), online `VACUUM INTO` backups, and a 1:1 `TestAdversarial_*` threat-model suite ([SECURITY_THREAT_MODEL.md](SECURITY_THREAT_MODEL.md)).
 
 ---
 
 ## Quick Start
 
-### 1. Build from Source
-Requires Go `1.27+` and Node `22+` (only for building the embedded UI; the resulting binary has zero runtime dependencies).
+### 1. Local-First Solo Mode (Build from Source)
+Requires Go `1.27+` and Node `22+` (for building the embedded UI and optional runtime CLI installs).
 
 ```bash
 cd web && npm ci && npm run build && cd ..
 CGO_ENABLED=0 go build -o bin/cadence ./cmd/cadence
-```
 
-### 2. Local-First Solo Mode (Default)
-```bash
-# Start with a pre-seeded sample Enterprise project:
-./bin/cadence serve --addr 127.0.0.1:8080 --seed
-
-# Or start clean:
+# Start clean:
 ./bin/cadence serve --addr 127.0.0.1:8080
+
+# Or start with a pre-seeded sample Enterprise project:
+./bin/cadence serve --addr 127.0.0.1:8080 --seed
 ```
 Open **http://127.0.0.1:8080**.
 
-### 3. Multi-User Team Mode
+### 2. Multi-User Team Mode (Docker / Container)
+The [Dockerfile](Dockerfile) ships a non-root `node:22-bookworm-slim` image pre-configured for team mode (`CADENCE_AUTH_MODE=team`, `CADENCE_COOKIE_SECURE=true`, `CADENCE_DATA_DIR=/data`, automatic `$PORT` binding).
+
 ```bash
-./bin/cadence init-user --username admin --name "Engineering Lead" --password "your-strong-password"
-./bin/cadence serve --addr 0.0.0.0:8080 --auth team --cookie-secure
+docker build -t cadence:latest .
+
+docker run -d \
+  --name cadence \
+  -p 8080:8080 \
+  -v cadence-data:/data \
+  -e CADENCE_CREDENTIAL_KEY="$(openssl rand -base64 32)" \
+  -e CADENCE_COOKIE_SECURE=false \
+  cadence:latest
+
+# View the one-time admin setup token printed at startup:
+docker logs cadence
 ```
 
-### 4. Operational CLI Commands
+1. Open Cadence in your browser, paste the **One-time admin setup token** from the container/terminal logs, and create your admin account.
+2. In **Step 2**, click **Install CLI** for any coding agent CLIs you want (**Claude Code**, **Gemini CLI**, **OpenAI Codex**, **Pi**) and verify/save API keys (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`).
+3. Invite teammates anytime from **Team** in the top bar using single-use expiring invite links, and add more CLIs or rotate keys anytime from **Runtimes**.
+
+*(Prefer headless user creation? Run `./bin/cadence init-user --username admin --name "Engineering Lead" --password "your-strong-password"` before booting `serve --auth team`.)*
+
+### 3. Operational CLI Commands
 ```bash
 # Consistent online SQLite backup (mode 0600, excludes credential.key):
 ./bin/cadence backup --out /path/to/cadence-backup.db
 
-# Verify credential encryption key against every stored project secret:
+# Verify credential encryption key against all stored Git & LLM provider secrets:
 ./bin/cadence self-test
 
-# Atomic key rotation (takes mandatory pre-rotation VACUUM INTO backup):
+# Atomic key rotation across Git PATs & provider vault keys (takes pre-rotation backup):
 ./bin/cadence rotate-key --dry-run
 ./bin/cadence rotate-key
 
 # Daemon-proxied MCP stdio bridge (never opens a second SQLite connection):
 ./bin/cadence mcp --url http://127.0.0.1:8080/mcp --token <project-mcp-token>
 ```
+
+For full container checklists, environment variables, MCP tool schemas, and restore/rotation runbooks, see the **[Documentation Manual](docs/getting-started.md)**.
 
 ---
 
@@ -97,6 +130,7 @@ cd web && npm run dev
 # Full quality check (CI parity)
 go vet ./...
 go test ./... -race -count=1
+CGO_ENABLED=0 go build ./...
 ```
 
 See [AGENTS.md](AGENTS.md) for the **Analyze → Build → Harden → Test** engineering standard and [SECURITY_THREAT_MODEL.md](SECURITY_THREAT_MODEL.md) for security invariants.

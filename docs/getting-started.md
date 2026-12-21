@@ -1,0 +1,161 @@
+# Getting Started & Initial Setup Manual
+
+This guide walks through installing Cadence locally or in a container, completing the two-step first-run onboarding flow, inviting your team, and connecting your first Git repository.
+
+---
+
+## 1. Choose Your Deployment Mode
+
+Cadence ships as a single static Go binary with an embedded React UI and supports two authentication modes:
+
+| Mode | Flag / Env | Best For | Auth & Clone Policy |
+|---|---|---|---|
+| **Local-First Solo** | `--auth local` (default) | Individual developer workstation | Auto-signed in as local admin on `127.0.0.1`; allows cloning to default `<data-dir>/repos/<key>` or custom local paths; uses your already-installed local CLIs (`claude`, `agy`, `gemini`, `codex`, `pi`). |
+| **Multi-User Team** | `--auth team` or `CADENCE_AUTH_MODE=team` | Shared servers, VMs, and cloud containers | Deny-by-default session auth (Argon2id + `HttpOnly`/`SameSite=Lax`/`Secure` cookies); one-time startup admin setup token; single-use team invite links; clone paths strictly confined to `<data-dir>/repos/<key>`. |
+
+---
+
+## 2. Option A — Run Locally from Source
+
+### Prerequisites
+- **Go 1.27+**
+- **Node.js 22+** (only required to build the embedded UI bundle, or for one-click agent CLI installs)
+- **Git**
+
+### Build & Start
+```bash
+# 1. Build the embedded React SPA
+cd web && npm ci && npm run build && cd ..
+
+# 2. Build the single static Go binary
+CGO_ENABLED=0 go build -o bin/cadence ./cmd/cadence
+
+# 3. Start Cadence in local solo mode
+./bin/cadence serve --addr 127.0.0.1:8080
+
+# (Optional) Start with a pre-seeded demo project to explore the UI:
+./bin/cadence serve --addr 127.0.0.1:8080 --seed
+```
+
+Open **http://127.0.0.1:8080** in your browser.
+
+---
+
+## 3. Option B — Deploy with Docker / Containers (Team Mode)
+
+The included [Dockerfile](../Dockerfile) builds a multi-stage `node:22-bookworm-slim` image containing:
+- The static `cadence` binary (`/usr/local/bin/cadence`)
+- Node.js 22 + `npm` (for persistent runtime CLI installation into `/data/tools`)
+- `git`, `curl`, `ca-certificates`, and `tzdata`
+- Non-root user `cadence` (UID `10001`) owning `/data`
+
+### Default Container Environment
+| Variable | Default in Dockerfile | Purpose |
+|---|---|---|
+| `CADENCE_DATA_DIR` | `/data` | Persistent storage for `cadence.db`, cloned repos (`/data/repos`), and installed CLIs (`/data/tools`). |
+| `CADENCE_AUTH_MODE` | `team` | Enables multi-user sessions and first-run admin setup token. |
+| `CADENCE_COOKIE_SECURE` | `true` | Marks session cookies `Secure` (set `false` only for plain-HTTP localhost testing). |
+| `PORT` | `8080` | Automatically binds `0.0.0.0:$PORT` on platforms that inject `PORT` dynamically. |
+
+### Build & Run with Docker
+```bash
+# Build the image
+docker build -t cadence:latest .
+
+# (Optional) Pre-bake coding CLIs into the image at build time:
+docker build \
+  --build-arg INSTALL_CLIS="@anthropic-ai/claude-code @google/gemini-cli" \
+  -t cadence:latest .
+
+# Generate a 256-bit credential encryption key (store in your host's secret manager)
+openssl rand -base64 32
+
+# Run with a persistent volume at /data
+docker run -d \
+  --name cadence \
+  -p 8080:8080 \
+  -v cadence-data:/data \
+  -e CADENCE_CREDENTIAL_KEY="<your-generated-key>" \
+  -e CADENCE_COOKIE_SECURE=false \
+  cadence:latest
+```
+
+> **Production container checklist:**
+> 1. **Mount a persistent volume at `/data`** so your SQLite database (`cadence.db`), cloned repositories (`/data/repos`), and installed agent CLIs (`/data/tools`) survive redeploys.
+> 2. **Set `CADENCE_CREDENTIAL_KEY`** as an environment secret so encrypted Git PATs and LLM provider API keys remain decryptable across container restarts.
+> 3. **Keep `CADENCE_COOKIE_SECURE=true`** whenever Cadence sits behind HTTPS / TLS termination (the default in the Dockerfile).
+> 4. **Optionally set LLM provider API keys** (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`) as container env vars — or configure them later in Step 2 via Cadence's encrypted vault.
+
+---
+
+## 4. Two-Step First-Run Onboarding (Team Mode)
+
+When Cadence starts in `team` mode with an empty `users` table, it automatically protects initial setup with a cryptographically random **one-time startup token** (256-bit, held in memory only, never written to env vars or disk).
+
+### Step 1 — Claim the Initial Admin Account
+1. Inspect your container or terminal startup logs (`docker logs cadence`):
+   ```text
+   ================================================================
+   Cadence first-run admin setup required (no users exist yet).
+   One-time admin setup token: <random-token>
+   Open Cadence in your browser and paste this token to create your
+   initial admin account. This token is invalidated after one use.
+   ================================================================
+   ```
+2. Open Cadence in your browser — it automatically displays **First-Run Admin Setup**.
+3. Paste the **One-Time Setup Token**, choose your **Username**, **Display Name**, **Email**, and **Password** (minimum 8 characters), and click **Create Admin Account**.
+4. Cadence atomically creates your `admin` account, permanently invalidates the setup token, signs you in with an `HttpOnly` session cookie, and transitions straight to Step 2.
+
+*(For automated headless provisioning, you can also run `cadence init-user --username admin --name "Admin" --password "..."` before first start — when at least one user already exists, no setup token is generated.)*
+
+### Step 2 — Configure Agent Runtimes & API Keys
+Right after Step 1, Cadence presents **Configure Agent Runtimes & API Keys** (you can complete it immediately or click **Skip for now** and return anytime via **Runtimes** in the top header):
+
+1. **Install Coding Agent CLIs:** Click **Install CLI** on any runtime you want (**Claude Code**, **Gemini CLI**, **OpenAI Codex CLI**, **Pi Coding Agent**). Cadence installs it into `<data-dir>/tools` so it persists across restarts. Any CLI already on `PATH` (including **Antigravity `agy`** locally) is auto-detected.
+2. **Verify or Save API Keys:**
+   - If you already set `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `OPENAI_API_KEY` in your container environment, Cadence shows **`CONFIGURED VIA ENV`** automatically.
+   - Otherwise, you can paste a key into the write-only **Encrypted in Vault** input (AES-256-GCM encrypted at rest, injected strictly into runs for its matching provider, zero container restart required).
+3. Click **Continue to Cadence**.
+
+See [Agents, Runtimes & MCP Manual](agents-and-runtimes.md) for deep details on CLI runners, provider scoping, and cost controls.
+
+---
+
+## 5. Inviting Teammates (Admin-Only)
+
+Never share admin credentials or put teammate passwords in environment variables.
+
+1. Click **Team** in the top navigation bar (visible to `admin` users in `team` mode).
+2. Under **Generate Single-Use Invite Link**, choose a role (`Member` or `Admin`), optionally enter the teammate's email, pick an expiration (`24 hours`, `3 days`, or `7 days`), and click **Create Invite Link**.
+3. Copy the generated one-time URL (`https://<your-host>/invite/<token>`) and send it to your teammate.
+   - Only the SHA-256 hash of the token is stored in SQLite; the raw link is displayed once.
+4. When your teammate opens the link, Cadence verifies the invite, pre-fills their email, and lets them choose their own username and password. Once accepted, the invite is atomically marked **`USED`** and cannot be replayed.
+5. Admins can revoke unused invites or remove team members from the same **Team** modal (removing a user immediately invalidates all of their active sessions).
+
+---
+
+## 6. Adding Your First Project (Local or Remote Clone)
+
+Click **`+`** next to the project switcher in the top header to open **Create Project**.
+
+### Option 1: Clone Remote Repo (Recommended for Containers & Clean Isolation)
+1. Select **Clone Remote Repo**.
+2. Paste an **HTTPS Git URL** (e.g., `https://github.com/org/repo.git`). Project Name and Project Key auto-populate automatically and can be edited freely.
+3. For private repositories, expand/fill **HTTPS Username** (defaults to `x-access-token` for GitHub/GitLab PATs) and **Personal Access Token**. The PAT is encrypted with AES-256-GCM and fail-closed pinned to the repository's HTTPS host allowlist.
+4. Destination defaults to `<data-dir>/repos/<project-key>` (in `team` mode, custom paths outside `<data-dir>/repos` are blocked to prevent arbitrary server writes).
+5. Click **Clone & Create Project**. Cadence clones safely into a staging directory before atomic rename, auto-detects the repository's default branch, configures `allowed_hosts`, records `git_repo_clone` in the Security Audit Log, and optionally seeds the starter AI engineering team.
+
+### Option 2: Local Directory
+1. Select **Local Directory**.
+2. Enter Project Name, Project Key, and the path to an existing local Git checkout (e.g., `/home/user/code/my-app`).
+3. Click **Create Project**.
+
+### Keeping Cloned Repositories Up to Date
+Open **Project Settings → Git & Credentials** and click **Sync from Remote** anytime. Cadence fetches pruned refs directly from your allowlisted `repo_url` (`git fetch --prune`) and safely fast-forwards the default branch if your checkout is clean (never rewriting history or touching dirty files).
+
+---
+
+## Next Steps
+- [Agents, Runtimes & MCP Manual](agents-and-runtimes.md) — Learn how Cadence executes CLIs, manages budgets, and exposes its 12 MCP tools.
+- [Operations & Configuration Reference](operations-and-configuration.md) — Full CLI flag, environment variable, merge queue, backup, and key-rotation runbook.
+- [Security Threat Model](../SECURITY_THREAT_MODEL.md) — Executable threat-to-test matrix.
