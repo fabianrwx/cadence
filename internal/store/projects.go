@@ -554,6 +554,69 @@ func (s *Store) DeleteEpic(ctx context.Context, projectID, epicID string) error 
 	return nil
 }
 
+// --- Provider Credentials ---
+
+func (s *Store) UpsertProviderCredential(ctx context.Context, cred ProviderCredential) (ProviderCredential, error) {
+	if cred.UpdatedAt == "" {
+		cred.UpdatedAt = nowUTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO provider_credentials (env_var, credential_encrypted, updated_by_user_id, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(env_var) DO UPDATE SET
+			credential_encrypted = excluded.credential_encrypted,
+			updated_by_user_id = excluded.updated_by_user_id,
+			updated_at = excluded.updated_at`,
+		cred.EnvVar, cred.CredentialEncrypted, nullStr(cred.UpdatedByUserID), cred.UpdatedAt,
+	)
+	if err != nil {
+		return ProviderCredential{}, fmt.Errorf("store: upsert provider credential: %w", err)
+	}
+	return cred, nil
+}
+
+func (s *Store) GetProviderCredential(ctx context.Context, envVar string) (ProviderCredential, error) {
+	var c ProviderCredential
+	err := s.db.QueryRowContext(ctx, `
+		SELECT env_var, credential_encrypted, COALESCE(updated_by_user_id, ''), updated_at
+		FROM provider_credentials WHERE env_var = ?`, envVar,
+	).Scan(&c.EnvVar, &c.CredentialEncrypted, &c.UpdatedByUserID, &c.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ProviderCredential{}, ErrNotFound
+	}
+	return c, err
+}
+
+func (s *Store) ListProviderCredentials(ctx context.Context) ([]ProviderCredential, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT env_var, credential_encrypted, COALESCE(updated_by_user_id, ''), updated_at
+		FROM provider_credentials ORDER BY env_var ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ProviderCredential, 0)
+	for rows.Next() {
+		var c ProviderCredential
+		if err := rows.Scan(&c.EnvVar, &c.CredentialEncrypted, &c.UpdatedByUserID, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteProviderCredential(ctx context.Context, envVar string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM provider_credentials WHERE env_var = ?`, envVar)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // --- Audit Events ---
 
 func (s *Store) RecordAuditEvent(ctx context.Context, ev AuditEvent) error {

@@ -42,6 +42,13 @@ type UserInvite struct {
 	CreatedAt       string `json:"created_at"`
 }
 
+type ProviderCredential struct {
+	EnvVar              string `json:"env_var"`
+	CredentialEncrypted string `json:"-"`
+	UpdatedByUserID     string `json:"updated_by_user_id"`
+	UpdatedAt           string `json:"updated_at"`
+}
+
 type Project struct {
 	ID                     string              `json:"id"`
 	Key                    string              `json:"key"`

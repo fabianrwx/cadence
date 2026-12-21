@@ -408,4 +408,45 @@ func TestAdversarial_TeamInitialSetupTokenAndInviteLifecycle(t *testing.T) {
 	if accReplayRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on invite replay, got %d %s", accReplayRec.Code, accReplayRec.Body.String())
 	}
+
+	// Admin can inspect runtimes & save allowlisted provider key; member gets 403; unallowlisted env var gets 400.
+	rtReq := httptest.NewRequest(http.MethodGet, "/api/system/agent-runtimes", nil)
+	rtReq.AddCookie(adminCookies[0])
+	rtRec := httptest.NewRecorder()
+	srv.ServeHTTP(rtRec, rtReq)
+	if rtRec.Code != http.StatusOK || !strings.Contains(rtRec.Body.String(), `"claude"`) {
+		t.Fatalf("GET /api/system/agent-runtimes failed: %d %s", rtRec.Code, rtRec.Body.String())
+	}
+
+	memberRT := httptest.NewRequest(http.MethodGet, "/api/system/agent-runtimes", nil)
+	memberRT.AddCookie(memberCookies[0])
+	memberRTRec := httptest.NewRecorder()
+	srv.ServeHTTP(memberRTRec, memberRT)
+	if memberRTRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for member /api/system/agent-runtimes, got %d", memberRTRec.Code)
+	}
+
+	badKeyReq := httptest.NewRequest(http.MethodPut, "/api/system/provider-keys/LD_PRELOAD", strings.NewReader(`{"value":"evil"}`))
+	badKeyReq.AddCookie(adminCookies[0])
+	badKeyRec := httptest.NewRecorder()
+	srv.ServeHTTP(badKeyRec, badKeyReq)
+	if badKeyRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unallowlisted provider key, got %d %s", badKeyRec.Code, badKeyRec.Body.String())
+	}
+
+	saveKeyReq := httptest.NewRequest(http.MethodPut, "/api/system/provider-keys/ANTHROPIC_API_KEY", strings.NewReader(`{"value":"sk-ant-api-test"}`))
+	saveKeyReq.AddCookie(adminCookies[0])
+	saveKeyRec := httptest.NewRecorder()
+	srv.ServeHTTP(saveKeyRec, saveKeyReq)
+	if saveKeyRec.Code != http.StatusOK || strings.Contains(saveKeyRec.Body.String(), "sk-ant-api-test") {
+		t.Fatalf("PUT provider key failed or leaked plaintext: %d %s", saveKeyRec.Code, saveKeyRec.Body.String())
+	}
+
+	delKeyReq := httptest.NewRequest(http.MethodDelete, "/api/system/provider-keys/ANTHROPIC_API_KEY", nil)
+	delKeyReq.AddCookie(adminCookies[0])
+	delKeyRec := httptest.NewRecorder()
+	srv.ServeHTTP(delKeyRec, delKeyReq)
+	if delKeyRec.Code != http.StatusOK {
+		t.Fatalf("DELETE provider key failed: %d %s", delKeyRec.Code, delKeyRec.Body.String())
+	}
 }

@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/fabianrwx/cadence/internal/domain"
 	"github.com/fabianrwx/cadence/internal/events"
 	"github.com/fabianrwx/cadence/internal/secret"
@@ -146,5 +148,106 @@ echo '{"type":"result","session_id":"sess-real-1","total_cost_usd":0.35,"result"
 	comments, err := st.ListComments(ctx, iss.ID)
 	if err != nil || len(comments) == 0 || comments[0].AuthorKind != "agent" {
 		t.Fatalf("expected agent summary comment on issue, got %+v", comments)
+	}
+}
+
+func TestManagerScopedVaultKeyInjectionAndToolsBinDir(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "cadence.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	bus := events.NewBus()
+	key, err := secret.DeriveKey("vault-scope-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := service.New(st, bus, key)
+	u, err := svc.EnsureLocalUser(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SetProviderKey(ctx, u, "ANTHROPIC_API_KEY", "sk-ant-vault-only"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SetProviderKey(ctx, u, "OPENAI_API_KEY", "sk-openai-must-not-leak"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Put a fake "claude" binary ONLY inside managed toolsDir (not on parent PATH).
+	toolsDir := filepath.Join(t.TempDir(), "tools")
+	binDir := filepath.Join(toolsDir, "node_modules", ".bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outFile := filepath.Join(t.TempDir(), "captured.txt")
+	fakeClaude := filepath.Join(binDir, "claude")
+	script := "#!/bin/sh\nprintf 'ANT=%s\nOAI=%s\n' \"$ANTHROPIC_API_KEY\" \"$OPENAI_API_KEY\" > " + outFile + "\necho '{\"type\":\"result\",\"result\":\"ok\"}'\n"
+	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	proj, err := svc.CreateProject(ctx, service.CreateProjectInput{Key: "VLT", Name: "Vault Test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := st.CreateAgent(ctx, store.Agent{
+		ID:         uuid.NewString(),
+		ProjectID:  proj.ID,
+		Name:       "Claude Bot",
+		Handle:     "claude-bot",
+		Provider:   "claude",
+		CLICommand: "claude",
+		Role:       domain.RoleDeveloper,
+		Enabled:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	iss, err := svc.CreateIssue(ctx, proj.Key, u.ID, service.CreateIssueInput{
+		Title:           "Verify scoped vault key",
+		Status:          domain.StatusTodo,
+		AssignedAgentID: ag.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(st, bus, NewLocalExecRunner())
+	mgr.SetToolsDir(toolsDir)
+	mgr.SetEncryptionKey(key)
+
+	ch, unsub := bus.Subscribe(proj.ID)
+	defer unsub()
+
+	runRec, err := mgr.Dispatch(ctx, DispatchInput{ProjectKey: proj.Key, IssueKey: iss.Key, Kind: "implement"})
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			if ev.Type == "run.finished" && ev.EntityID == runRec.ID {
+				raw, readErr := os.ReadFile(outFile)
+				if readErr != nil {
+					t.Fatalf("expected managed claude binary to execute: %v", readErr)
+				}
+				got := string(raw)
+				if !strings.Contains(got, "ANT=sk-ant-vault-only") {
+					t.Fatalf("expected ANTHROPIC_API_KEY injected into claude run, got %q", got)
+				}
+				if strings.Contains(got, "sk-openai-must-not-leak") {
+					t.Fatalf("CRITICAL: OPENAI_API_KEY leaked into claude run: %q", got)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for managed claude run to finish")
+		}
 	}
 }

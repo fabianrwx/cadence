@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -34,6 +35,7 @@ type RunRequest struct {
 	Prompt        string
 	ResumeID      string
 	MCPConfigPath string
+	ToolsBinDir   string
 	ExtraEnv      []string
 	Timeout       time.Duration
 }
@@ -95,9 +97,15 @@ func ScrubbedEnv(extra ...string) []string {
 	}
 
 	out := []string{"TERM=dumb", "CI=1"}
+	overrides := make(map[string]bool, len(extra))
+	for _, kv := range extra {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			overrides[k] = true
+		}
+	}
 	for _, kv := range os.Environ() {
 		k, _, ok := strings.Cut(kv, "=")
-		if !ok || blockedExact[k] {
+		if !ok || blockedExact[k] || overrides[k] {
 			continue
 		}
 		for _, p := range allowedPrefixes {
@@ -108,6 +116,25 @@ func ScrubbedEnv(extra ...string) []string {
 		}
 	}
 	return append(out, extra...)
+}
+
+// ProviderEnvVars returns the allowlisted LLM API key env vars applicable to a
+// given agent provider (least-privilege scoping).
+func ProviderEnvVars(provider string) []string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "claude":
+		return []string{"ANTHROPIC_API_KEY"}
+	case "gemini":
+		return []string{"GEMINI_API_KEY"}
+	case "codex":
+		return []string{"OPENAI_API_KEY"}
+	case "pi":
+		return []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"}
+	case "agy":
+		return []string{"GEMINI_API_KEY"}
+	default:
+		return nil
+	}
 }
 
 // BuildCommand builds the provider-specific headless streaming CLI command.
@@ -124,6 +151,8 @@ func BuildCommand(req RunRequest) (string, []string, error) {
 			bin = "gemini"
 		case "codex":
 			bin = "codex"
+		case "pi":
+			bin = "pi"
 		default:
 			return "", nil, errors.New("runner: cli_command is required for custom provider")
 		}
@@ -162,6 +191,14 @@ func BuildCommand(req RunRequest) (string, []string, error) {
 
 	case "codex":
 		args := []string{"exec", "--json", "--full-auto"}
+		if req.Model != "" {
+			args = append(args, "--model", req.Model)
+		}
+		args = append(args, req.Prompt)
+		return bin, args, nil
+
+	case "pi":
+		args := []string{"-p", "--mode", "json"}
 		if req.Model != "" {
 			args = append(args, "--model", req.Model)
 		}
@@ -411,11 +448,27 @@ func (r *LocalExecRunner) Start(ctx context.Context, req RunRequest) (RunHandle,
 		runCtx, cancel = context.WithCancel(ctx)
 	}
 
+	extraEnv := append([]string(nil), req.ExtraEnv...)
+	if strings.TrimSpace(req.ToolsBinDir) != "" {
+		if !filepath.IsAbs(bin) && !strings.ContainsRune(bin, os.PathSeparator) {
+			candidate := filepath.Join(req.ToolsBinDir, bin)
+			if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+				bin = candidate
+			}
+		}
+		curPath := os.Getenv("PATH")
+		if curPath != "" {
+			extraEnv = append(extraEnv, "PATH="+req.ToolsBinDir+string(os.PathListSeparator)+curPath)
+		} else {
+			extraEnv = append(extraEnv, "PATH="+req.ToolsBinDir)
+		}
+	}
+
 	cmd := exec.Command(bin, args...)
 	if req.WorkDir != "" {
 		cmd.Dir = req.WorkDir
 	}
-	cmd.Env = ScrubbedEnv(req.ExtraEnv...)
+	cmd.Env = ScrubbedEnv(extraEnv...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stdout, err := cmd.StdoutPipe()

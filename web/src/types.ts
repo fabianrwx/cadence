@@ -46,6 +46,39 @@ export interface UserInvite {
   created_at: string
 }
 
+export interface AgentRuntimeStatus {
+  id: string
+  name: string
+  description: string
+  binary: string
+  npm_package?: string
+  installable: boolean
+  required_env_vars: string[]
+  any_env_var: boolean
+  docs_hint: string
+  installed: boolean
+  install_source?: 'managed' | 'path' | ''
+  binary_path?: string
+  auth_ready: boolean
+  auth_source: 'env' | 'vault' | 'local_auth' | 'missing'
+}
+
+export interface ProviderKeyStatus {
+  env_var: string
+  label: string
+  hint: string
+  source: 'env' | 'vault' | 'missing'
+  configured: boolean
+  updated_at?: string
+}
+
+export interface AgentRuntimesReport {
+  tools_dir: string
+  npm_available: boolean
+  runtimes: AgentRuntimeStatus[]
+  provider_keys: ProviderKeyStatus[]
+}
+
 export interface Project {
   id: string
   key: string

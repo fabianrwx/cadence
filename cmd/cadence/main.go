@@ -140,8 +140,10 @@ func runServe(args []string) error {
 	}
 
 	bus := events.NewBus()
+	toolsDir := filepath.Join(*dataDir, "tools")
 	svc := service.New(st, bus, encKey)
 	svc.SetReposDir(filepath.Join(*dataDir, "repos"))
+	svc.SetToolsDir(toolsDir)
 	svc.SetManagedReposOnly(*authMode == "team")
 	if *authMode == "team" {
 		setupToken, needed, err := svc.EnsureSetupToken(ctx)
@@ -187,10 +189,14 @@ func runServe(args []string) error {
 
 	runMgr := runner.NewManager(st, bus, nil)
 	runMgr.SetBroker(credBroker)
+	runMgr.SetToolsDir(toolsDir)
+	runMgr.SetEncryptionKey(encKey)
 
 	baseURL := "http://" + *addr
 	if strings.HasPrefix(*addr, ":") {
 		baseURL = "http://127.0.0.1" + *addr
+	} else if strings.HasPrefix(*addr, "0.0.0.0:") {
+		baseURL = "http://127.0.0.1:" + strings.TrimPrefix(*addr, "0.0.0.0:")
 	}
 	orch := orchestrator.New(st, bus, runMgr, nil, baseURL)
 	orch.Start(ctx)

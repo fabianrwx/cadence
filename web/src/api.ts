@@ -3,6 +3,8 @@ import { useQueryClient } from '@tanstack/react-query'
 import type {
   Agent,
   AgentPreset,
+  AgentRuntimesReport,
+  AgentRuntimeStatus,
   AuditEvent,
   DiffFile,
   EngineeringMemory,
@@ -16,6 +18,7 @@ import type {
   PreviewInstance,
   Project,
   ProjectDAG,
+  ProviderKeyStatus,
   SyncResult,
   User,
   UserInvite,
@@ -87,6 +90,25 @@ export const api = {
     }),
   revokeTeamInvite: (inviteId: string) =>
     request<{ deleted: boolean }>(`/api/team/invites/${inviteId}`, { method: 'DELETE' }),
+
+  listAgentRuntimes: () => request<AgentRuntimesReport>('/api/system/agent-runtimes'),
+  installAgentRuntime: (id: string) =>
+    request<AgentRuntimeStatus>(`/api/system/agent-runtimes/${encodeURIComponent(id)}/install`, {
+      method: 'POST',
+    }),
+  uninstallAgentRuntime: (id: string) =>
+    request<AgentRuntimeStatus>(`/api/system/agent-runtimes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  setProviderKey: (envVar: string, value: string) =>
+    request<ProviderKeyStatus>(`/api/system/provider-keys/${encodeURIComponent(envVar)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ value }),
+    }),
+  deleteProviderKey: (envVar: string) =>
+    request<{ deleted: boolean }>(`/api/system/provider-keys/${encodeURIComponent(envVar)}`, {
+      method: 'DELETE',
+    }),
 
   listProjects: () => request<Project[]>('/api/projects'),
   createProject: (payload: Record<string, unknown>) =>

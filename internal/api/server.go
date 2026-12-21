@@ -122,6 +122,12 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	apiMux.HandleFunc("POST /api/team/invites", s.handleCreateTeamInvite)
 	apiMux.HandleFunc("DELETE /api/team/invites/{inviteId}", s.handleRevokeTeamInvite)
 
+	apiMux.HandleFunc("GET /api/system/agent-runtimes", s.handleListAgentRuntimes)
+	apiMux.HandleFunc("POST /api/system/agent-runtimes/{id}/install", s.handleInstallAgentRuntime)
+	apiMux.HandleFunc("DELETE /api/system/agent-runtimes/{id}", s.handleUninstallAgentRuntime)
+	apiMux.HandleFunc("PUT /api/system/provider-keys/{envVar}", s.handleSetProviderKey)
+	apiMux.HandleFunc("DELETE /api/system/provider-keys/{envVar}", s.handleDeleteProviderKey)
+
 	apiMux.HandleFunc("GET /api/projects", s.handleListProjects)
 	apiMux.HandleFunc("POST /api/projects", s.handleCreateProject)
 	apiMux.HandleFunc("GET /api/projects/{key}", s.handleGetProject)
@@ -429,6 +435,62 @@ func (s *Server) handleCreateTeamInvite(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleRevokeTeamInvite(w http.ResponseWriter, r *http.Request) {
 	actor, _ := r.Context().Value(userCtxKey).(store.User)
 	if err := s.svc.RevokeInvite(r.Context(), actor, r.PathValue("inviteId")); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleListAgentRuntimes(w http.ResponseWriter, r *http.Request) {
+	actor, _ := r.Context().Value(userCtxKey).(store.User)
+	report, err := s.svc.ListAgentRuntimes(r.Context(), actor)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleInstallAgentRuntime(w http.ResponseWriter, r *http.Request) {
+	actor, _ := r.Context().Value(userCtxKey).(store.User)
+	status, err := s.svc.InstallAgentRuntime(r.Context(), actor, r.PathValue("id"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) handleUninstallAgentRuntime(w http.ResponseWriter, r *http.Request) {
+	actor, _ := r.Context().Value(userCtxKey).(store.User)
+	status, err := s.svc.UninstallAgentRuntime(r.Context(), actor, r.PathValue("id"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) handleSetProviderKey(w http.ResponseWriter, r *http.Request) {
+	actor, _ := r.Context().Value(userCtxKey).(store.User)
+	var req struct {
+		Value string `json:"value"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	status, err := s.svc.SetProviderKey(r.Context(), actor, r.PathValue("envVar"), req.Value)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) handleDeleteProviderKey(w http.ResponseWriter, r *http.Request) {
+	actor, _ := r.Context().Value(userCtxKey).(store.User)
+	if err := s.svc.DeleteProviderKey(r.Context(), actor, r.PathValue("envVar")); err != nil {
 		writeServiceError(w, err)
 		return
 	}

@@ -130,8 +130,34 @@ func runRotateKey(args []string) error {
 		}
 	}
 
+	type provPlanItem struct {
+		envVar, nextCT string
+		deleteRow      bool
+	}
+	provCreds, err := st.ListProviderCredentials(ctx)
+	if err != nil {
+		return err
+	}
+	var provPlan []provPlanItem
+	for _, c := range provCreds {
+		if c.CredentialEncrypted == "" {
+			continue
+		}
+		if *revokeAll {
+			provPlan = append(provPlan, provPlanItem{envVar: c.EnvVar, deleteRow: true})
+			continue
+		}
+		rot, changed, err := secret.Reencrypt(c.CredentialEncrypted, oldKey, newKey)
+		if err != nil {
+			return fmt.Errorf("rotate-key: provider %s: %w", c.EnvVar, err)
+		}
+		if changed {
+			provPlan = append(provPlan, provPlanItem{envVar: c.EnvVar, nextCT: rot})
+		}
+	}
+
 	if *dryRun {
-		fmt.Printf("[dry-run] would update %d project credential(s) to key_id=%s\n", len(plan), secret.KeyID(newKey))
+		fmt.Printf("[dry-run] would update %d project credential(s) and %d provider key(s) to key_id=%s\n", len(plan), len(provPlan), secret.KeyID(newKey))
 		return nil
 	}
 
@@ -154,6 +180,17 @@ func runRotateKey(args []string) error {
 			return err
 		}
 	}
+	for _, item := range provPlan {
+		if item.deleteRow {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM provider_credentials WHERE env_var = ?`, item.envVar); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `UPDATE provider_credentials SET credential_encrypted = ?, updated_at = ? WHERE env_var = ?`, item.nextCT, now, item.envVar); err != nil {
+				return err
+			}
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -173,7 +210,7 @@ func runRotateKey(args []string) error {
 		}
 	}
 
-	fmt.Printf("Rotated %d project credential(s) to key_id=%s (backup: %s)\n", len(plan), secret.KeyID(newKey), backupPath)
+	fmt.Printf("Rotated %d project credential(s) and %d provider key(s) to key_id=%s (backup: %s)\n", len(plan), len(provPlan), secret.KeyID(newKey), backupPath)
 	return nil
 }
 

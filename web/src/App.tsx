@@ -5,6 +5,7 @@ import {
   Bot,
   ChevronLeft,
   ChevronRight,
+  Cpu,
   FileText,
   GitMerge,
   Inbox,
@@ -33,6 +34,7 @@ import { EpicsDagView } from './components/EpicsDagView'
 import { InsightsView } from './components/InsightsView'
 import { IssueDetailModal } from './components/IssueDetailModal'
 import { AgentsView, DeliveryView, InboxView, SettingsView } from './components/SecondaryViews'
+import { AgentRuntimesPanel } from './components/AgentRuntimesPanel'
 import { TeamModal } from './components/TeamModal'
 import type { Issue, IssueStatus } from './types'
 
@@ -55,6 +57,8 @@ export function App() {
   const [createIssueStatus, setCreateIssueStatus] = useState<IssueStatus | null>(null)
   const [showCreateProject, setShowCreateProject] = useState(false)
   const [showTeamModal, setShowTeamModal] = useState(false)
+  const [showRuntimesModal, setShowRuntimesModal] = useState(false)
+  const [showOnboardingRuntimes, setShowOnboardingRuntimes] = useState(false)
   const [showPalette, setShowPalette] = useState(false)
   const [urlInviteToken, setUrlInviteToken] = useState(() => extractInviteTokenFromURL())
 
@@ -162,7 +166,10 @@ export function App() {
       <TeamAuthScreen
         setupRequired={setupRequired}
         initialInviteToken={urlInviteToken}
-        onAuthenticated={() => {
+        onAuthenticated={(source) => {
+          if (source === 'setup') {
+            setShowOnboardingRuntimes(true)
+          }
           if (urlInviteToken) {
             setUrlInviteToken('')
             window.history.replaceState({}, '', '/')
@@ -176,6 +183,10 @@ export function App() {
         }}
       />
     )
+  }
+
+  if (showOnboardingRuntimes && meQuery.data?.user?.role === 'admin') {
+    return <AgentRuntimesPanel mode="onboarding" onClose={() => setShowOnboardingRuntimes(false)} />
   }
 
   return (
@@ -280,6 +291,16 @@ export function App() {
 
           {meQuery.data?.user && (
             <div className="flex items-center gap-1.5">
+              {meQuery.data.user.role === 'admin' && (
+                <button
+                  onClick={() => setShowRuntimesModal(true)}
+                  title="Install coding agent CLIs and manage LLM provider API keys"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-semibold border border-[var(--border-subtle)] hover:border-[var(--brand)] text-[var(--text-secondary)] hover:text-[var(--brand)]"
+                >
+                  <Cpu className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Runtimes</span>
+                </button>
+              )}
               {meQuery.data.auth_mode === 'team' && meQuery.data.user.role === 'admin' && (
                 <button
                   onClick={() => setShowTeamModal(true)}
@@ -543,6 +564,10 @@ export function App() {
         <TeamModal currentUser={meQuery.data.user} onClose={() => setShowTeamModal(false)} />
       )}
 
+      {showRuntimesModal && meQuery.data?.user?.role === 'admin' && (
+        <AgentRuntimesPanel mode="modal" onClose={() => setShowRuntimesModal(false)} />
+      )}
+
       {showPalette && activeKey && (
         <CommandPalette
           issues={issues}
@@ -621,7 +646,7 @@ function TeamAuthScreen({
 }: {
   setupRequired: boolean
   initialInviteToken: string
-  onAuthenticated: () => void
+  onAuthenticated: (source: 'setup' | 'invite' | 'login') => void
   onCancelInvite: () => void
 }) {
   const [mode, setMode] = useState<'setup' | 'invite' | 'login'>(() =>
@@ -667,7 +692,7 @@ function TeamAuthScreen({
         email: email.trim(),
         password,
       }),
-    onSuccess: onAuthenticated,
+    onSuccess: () => onAuthenticated('setup'),
     onError: (e: Error) => setErr(e.message),
   })
 
@@ -680,13 +705,13 @@ function TeamAuthScreen({
         email: email.trim(),
         password,
       }),
-    onSuccess: onAuthenticated,
+    onSuccess: () => onAuthenticated('invite'),
     onError: (e: Error) => setErr(e.message),
   })
 
   const loginMut = useMutation({
     mutationFn: () => api.login(username.trim(), password),
-    onSuccess: onAuthenticated,
+    onSuccess: () => onAuthenticated('login'),
     onError: (e: Error) => setErr(e.message),
   })
 

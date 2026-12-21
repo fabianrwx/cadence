@@ -18,6 +18,7 @@ import (
 	"github.com/fabianrwx/cadence/internal/events"
 	"github.com/fabianrwx/cadence/internal/hostallow"
 	"github.com/fabianrwx/cadence/internal/mcp"
+	"github.com/fabianrwx/cadence/internal/secret"
 	"github.com/fabianrwx/cadence/internal/store"
 	"github.com/fabianrwx/cadence/internal/vcs"
 )
@@ -47,10 +48,12 @@ type DispatchInput struct {
 // concurrency limits and real USD budget circuit breakers, mints per-run Git
 // broker capabilities, persists structured RunEvents, and broadcasts SSE updates.
 type Manager struct {
-	store  *store.Store
-	bus    *events.Bus
-	runner Runner
-	broker *broker.Broker
+	store    *store.Store
+	bus      *events.Bus
+	runner   Runner
+	broker   *broker.Broker
+	toolsDir string
+	encKey   []byte
 
 	mu        sync.Mutex
 	active    map[string]RunHandle // runID -> handle
@@ -79,6 +82,23 @@ func NewManager(st *store.Store, bus *events.Bus, r Runner) *Manager {
 func (m *Manager) SetBroker(b *broker.Broker) {
 	m.mu.Lock()
 	m.broker = b
+	m.mu.Unlock()
+}
+
+// SetToolsDir configures the persistent managed tools directory (<data-dir>/tools)
+// whose node_modules/.bin is prepended to agent subprocess PATHs.
+func (m *Manager) SetToolsDir(dir string) {
+	m.mu.Lock()
+	m.toolsDir = strings.TrimSpace(dir)
+	m.mu.Unlock()
+}
+
+// SetEncryptionKey configures the AES-256-GCM key used to decrypt optional
+// provider API keys stored in provider_credentials (injected only into matching
+// provider runs when not already set in the container environment).
+func (m *Manager) SetEncryptionKey(key []byte) {
+	m.mu.Lock()
+	m.encKey = key
 	m.mu.Unlock()
 }
 
@@ -311,6 +331,31 @@ func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRu
 		extraEnv = append(extraEnv, "CADENCE_MCP_URL="+mcpURL, "CADENCE_MCP_TOKEN="+mcpToken)
 	}
 
+	m.mu.Lock()
+	toolsDir := m.toolsDir
+	encKey := m.encKey
+	m.mu.Unlock()
+
+	// Inject decrypted vault API keys ONLY for this agent's provider when the
+	// container environment does not already provide the env var.
+	if len(encKey) == 32 {
+		for _, envVar := range ProviderEnvVars(ag.Provider) {
+			if strings.TrimSpace(os.Getenv(envVar)) != "" {
+				continue
+			}
+			if cred, credErr := m.store.GetProviderCredential(ctx, envVar); credErr == nil && cred.CredentialEncrypted != "" {
+				if pt, decErr := secret.Decrypt(cred.CredentialEncrypted, encKey); decErr == nil && strings.TrimSpace(pt) != "" {
+					extraEnv = append(extraEnv, envVar+"="+strings.TrimSpace(pt))
+				}
+			}
+		}
+	}
+
+	var toolsBinDir string
+	if toolsDir != "" {
+		toolsBinDir = filepath.Join(toolsDir, "node_modules", ".bin")
+	}
+
 	handle, err := m.runner.Start(context.Background(), RunRequest{
 		RunID:         runID,
 		ProjectID:     proj.ID,
@@ -326,6 +371,7 @@ func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRu
 		Prompt:        prompt,
 		ResumeID:      resumeID,
 		MCPConfigPath: mcpCfg,
+		ToolsBinDir:   toolsBinDir,
 		ExtraEnv:      extraEnv,
 		Timeout:       m.timeout,
 	})

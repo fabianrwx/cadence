@@ -1,0 +1,554 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/fabianrwx/cadence/internal/secret"
+	"github.com/fabianrwx/cadence/internal/store"
+)
+
+// AgentRuntimeSpec defines one hardcoded, allowlisted coding agent CLI that
+// Cadence can detect and (when Installable is true) install into <data-dir>/tools.
+type AgentRuntimeSpec struct {
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Description     string   `json:"description"`
+	Binary          string   `json:"binary"`
+	NPMPackage      string   `json:"npm_package,omitempty"`
+	Installable     bool     `json:"installable"`
+	RequiredEnvVars []string `json:"required_env_vars"`
+	AnyEnvVar       bool     `json:"any_env_var"`
+	DocsHint        string   `json:"docs_hint"`
+}
+
+// ProviderKeySpec defines one allowlisted LLM API key env var.
+type ProviderKeySpec struct {
+	EnvVar string `json:"env_var"`
+	Label  string `json:"label"`
+	Hint   string `json:"hint"`
+}
+
+// ProviderKeyStatus reports whether a provider key is configured via container
+// env vars or Cadence's AES-256-GCM encrypted vault (never exposing secret values).
+type ProviderKeyStatus struct {
+	EnvVar     string `json:"env_var"`
+	Label      string `json:"label"`
+	Hint       string `json:"hint"`
+	Source     string `json:"source"` // "env" | "vault" | "missing"
+	Configured bool   `json:"configured"`
+	UpdatedAt  string `json:"updated_at,omitempty"`
+}
+
+// AgentRuntimeStatus combines static catalog metadata with live binary and
+// credential readiness detection.
+type AgentRuntimeStatus struct {
+	AgentRuntimeSpec
+	Installed     bool   `json:"installed"`
+	InstallSource string `json:"install_source,omitempty"` // "managed" | "path" | ""
+	BinaryPath    string `json:"binary_path,omitempty"`
+	AuthReady     bool   `json:"auth_ready"`
+	AuthSource    string `json:"auth_source"` // "env" | "vault" | "local_auth" | "missing"
+}
+
+// AgentRuntimesReport is the admin-facing snapshot returned by GET /api/system/agent-runtimes.
+type AgentRuntimesReport struct {
+	ToolsDir     string               `json:"tools_dir"`
+	NPMAvailable bool                 `json:"npm_available"`
+	Runtimes     []AgentRuntimeStatus `json:"runtimes"`
+	ProviderKeys []ProviderKeyStatus  `json:"provider_keys"`
+}
+
+var agentRuntimeCatalog = []AgentRuntimeSpec{
+	{
+		ID:              "claude",
+		Name:            "Claude Code",
+		Description:     "Anthropic's agentic coding CLI with stream-json output and native MCP support.",
+		Binary:          "claude",
+		NPMPackage:      "@anthropic-ai/claude-code",
+		Installable:     true,
+		RequiredEnvVars: []string{"ANTHROPIC_API_KEY"},
+		DocsHint:        "Set ANTHROPIC_API_KEY in container env vars or save it in Cadence's encrypted vault.",
+	},
+	{
+		ID:              "gemini",
+		Name:            "Gemini CLI",
+		Description:     "Google's headless Gemini coding CLI with stream-json output.",
+		Binary:          "gemini",
+		NPMPackage:      "@google/gemini-cli",
+		Installable:     true,
+		RequiredEnvVars: []string{"GEMINI_API_KEY"},
+		DocsHint:        "Set GEMINI_API_KEY in container env vars or save it in Cadence's encrypted vault.",
+	},
+	{
+		ID:              "codex",
+		Name:            "OpenAI Codex CLI",
+		Description:     "OpenAI's autonomous coding CLI (codex exec --json --full-auto).",
+		Binary:          "codex",
+		NPMPackage:      "@openai/codex",
+		Installable:     true,
+		RequiredEnvVars: []string{"OPENAI_API_KEY"},
+		DocsHint:        "Set OPENAI_API_KEY in container env vars or save it in Cadence's encrypted vault.",
+	},
+	{
+		ID:              "pi",
+		Name:            "Pi Coding Agent",
+		Description:     "Lightweight multi-provider coding CLI supporting Anthropic, OpenAI, and Gemini models.",
+		Binary:          "pi",
+		NPMPackage:      "@mariozechner/pi-coding-agent",
+		Installable:     true,
+		RequiredEnvVars: []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"},
+		AnyEnvVar:       true,
+		DocsHint:        "Configure at least one of ANTHROPIC_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY.",
+	},
+	{
+		ID:              "agy",
+		Name:            "Antigravity CLI",
+		Description:     "Google Antigravity CLI (auto-detected when installed on the host PATH).",
+		Binary:          "agy",
+		Installable:     false,
+		RequiredEnvVars: []string{},
+		DocsHint:        "Install locally on your workstation and sign in with your Antigravity account.",
+	},
+}
+
+var allowedProviderKeys = []ProviderKeySpec{
+	{EnvVar: "ANTHROPIC_API_KEY", Label: "Anthropic (Claude / Pi)", Hint: "sk-ant-..."},
+	{EnvVar: "GEMINI_API_KEY", Label: "Google Gemini (Gemini CLI / Pi)", Hint: "AIza..."},
+	{EnvVar: "OPENAI_API_KEY", Label: "OpenAI (Codex / Pi)", Hint: "sk-..."},
+}
+
+func lookupRuntimeSpec(id string) (AgentRuntimeSpec, bool) {
+	id = strings.ToLower(strings.TrimSpace(id))
+	for _, r := range agentRuntimeCatalog {
+		if r.ID == id {
+			return r, true
+		}
+	}
+	return AgentRuntimeSpec{}, false
+}
+
+func lookupProviderKeySpec(envVar string) (ProviderKeySpec, bool) {
+	envVar = strings.ToUpper(strings.TrimSpace(envVar))
+	for _, k := range allowedProviderKeys {
+		if k.EnvVar == envVar {
+			return k, true
+		}
+	}
+	return ProviderKeySpec{}, false
+}
+
+// SetToolsDir configures the persistent directory (<data-dir>/tools) where
+// Cadence installs managed agent CLIs so they survive container redeploys.
+func (s *Service) SetToolsDir(dir string) {
+	s.toolsDir = strings.TrimSpace(dir)
+}
+
+func (s *Service) ToolsDir() string { return s.toolsDir }
+
+// SetNPMCommand overrides the npm executable path (primarily for deterministic tests).
+func (s *Service) SetNPMCommand(bin string) {
+	s.npmCommand = strings.TrimSpace(bin)
+}
+
+func (s *Service) npmBinary() string {
+	if s.npmCommand != "" {
+		return s.npmCommand
+	}
+	return "npm"
+}
+
+func (s *Service) toolsBinDir() string {
+	if s.toolsDir == "" {
+		return ""
+	}
+	return filepath.Join(s.toolsDir, "node_modules", ".bin")
+}
+
+func (s *Service) detectBinary(binary string) (installed bool, source, binPath string) {
+	if binDir := s.toolsBinDir(); binDir != "" {
+		candidate := filepath.Join(binDir, binary)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return true, "managed", candidate
+		}
+	}
+	if p, err := exec.LookPath(binary); err == nil && p != "" {
+		return true, "path", p
+	}
+	return false, "", ""
+}
+
+func (s *Service) buildProviderKeyStatuses(ctx context.Context) ([]ProviderKeyStatus, map[string]ProviderKeyStatus, error) {
+	creds, err := s.store.ListProviderCredentials(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	vaultMap := make(map[string]store.ProviderCredential, len(creds))
+	for _, c := range creds {
+		if c.CredentialEncrypted != "" {
+			vaultMap[c.EnvVar] = c
+		}
+	}
+
+	out := make([]ProviderKeyStatus, 0, len(allowedProviderKeys))
+	byEnv := make(map[string]ProviderKeyStatus, len(allowedProviderKeys))
+	for _, spec := range allowedProviderKeys {
+		st := ProviderKeyStatus{
+			EnvVar: spec.EnvVar,
+			Label:  spec.Label,
+			Hint:   spec.Hint,
+			Source: "missing",
+		}
+		if strings.TrimSpace(os.Getenv(spec.EnvVar)) != "" {
+			st.Source = "env"
+			st.Configured = true
+		} else if vc, ok := vaultMap[spec.EnvVar]; ok {
+			st.Source = "vault"
+			st.Configured = true
+			st.UpdatedAt = vc.UpdatedAt
+		}
+		out = append(out, st)
+		byEnv[spec.EnvVar] = st
+	}
+	return out, byEnv, nil
+}
+
+func (s *Service) buildRuntimeStatus(spec AgentRuntimeSpec, keyMap map[string]ProviderKeyStatus) AgentRuntimeStatus {
+	installed, src, binPath := s.detectBinary(spec.Binary)
+	st := AgentRuntimeStatus{
+		AgentRuntimeSpec: spec,
+		Installed:        installed,
+		InstallSource:    src,
+		BinaryPath:       binPath,
+		AuthSource:       "missing",
+	}
+	if len(spec.RequiredEnvVars) == 0 {
+		if installed {
+			st.AuthReady = true
+			st.AuthSource = "local_auth"
+		}
+		return st
+	}
+	if spec.AnyEnvVar {
+		for _, envVar := range spec.RequiredEnvVars {
+			if ks, ok := keyMap[envVar]; ok && ks.Configured {
+				st.AuthReady = true
+				st.AuthSource = ks.Source
+				if ks.Source == "env" {
+					break
+				}
+			}
+		}
+		return st
+	}
+
+	allReady := true
+	sawVault := false
+	for _, envVar := range spec.RequiredEnvVars {
+		ks, ok := keyMap[envVar]
+		if !ok || !ks.Configured {
+			allReady = false
+			break
+		}
+		if ks.Source == "vault" {
+			sawVault = true
+		}
+	}
+	if allReady {
+		st.AuthReady = true
+		if sawVault {
+			st.AuthSource = "vault"
+		} else {
+			st.AuthSource = "env"
+		}
+	}
+	return st
+}
+
+// ListAgentRuntimes inspects installed agent CLIs and configured LLM provider
+// credentials (admin-only).
+func (s *Service) ListAgentRuntimes(ctx context.Context, actor store.User) (AgentRuntimesReport, error) {
+	if actor.Role != "admin" {
+		return AgentRuntimesReport{}, fmt.Errorf("%w: admin role required", ErrForbidden)
+	}
+	keys, keyMap, err := s.buildProviderKeyStatuses(ctx)
+	if err != nil {
+		return AgentRuntimesReport{}, err
+	}
+	runtimes := make([]AgentRuntimeStatus, 0, len(agentRuntimeCatalog))
+	for _, spec := range agentRuntimeCatalog {
+		runtimes = append(runtimes, s.buildRuntimeStatus(spec, keyMap))
+	}
+	_, npmErr := exec.LookPath(s.npmBinary())
+	return AgentRuntimesReport{
+		ToolsDir:     s.toolsDir,
+		NPMAvailable: npmErr == nil,
+		Runtimes:     runtimes,
+		ProviderKeys: keys,
+	}, nil
+}
+
+func scrubbedInstallerEnv() []string {
+	allowed := []string{"PATH=", "HOME=", "USER=", "TMPDIR=", "LANG=", "LC_", "HTTPS_PROXY=", "HTTP_PROXY=", "NO_PROXY=", "SSL_CERT_", "NODE_EXTRA_CA_CERTS=", "NPM_CONFIG_"}
+	out := []string{"CI=1", "NPM_CONFIG_UPDATE_NOTIFIER=false", "NPM_CONFIG_FUND=false", "NPM_CONFIG_AUDIT=false"}
+	for _, kv := range os.Environ() {
+		for _, p := range allowed {
+			if strings.HasPrefix(kv, p) {
+				out = append(out, kv)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func runNPM(ctx context.Context, npmBin string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, npmBin, args...)
+	cmd.Env = scrubbedInstallerEnv()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 3 * time.Second
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func (s *Service) acquireRuntimeLock(id string) (func(), error) {
+	s.installMu.Lock()
+	defer s.installMu.Unlock()
+	if s.installing == nil {
+		s.installing = make(map[string]bool)
+	}
+	if s.installing[id] {
+		return nil, fmt.Errorf("%w: runtime %q is already being installed or removed", store.ErrConflict, id)
+	}
+	s.installing[id] = true
+	return func() {
+		s.installMu.Lock()
+		delete(s.installing, id)
+		s.installMu.Unlock()
+	}, nil
+}
+
+// InstallAgentRuntime installs one hardcoded, allowlisted agent CLI into the
+// persistent <data-dir>/tools directory (admin-only, outside any DB tx).
+func (s *Service) InstallAgentRuntime(ctx context.Context, actor store.User, runtimeID string) (AgentRuntimeStatus, error) {
+	if actor.Role != "admin" {
+		return AgentRuntimeStatus{}, fmt.Errorf("%w: admin role required", ErrForbidden)
+	}
+	spec, ok := lookupRuntimeSpec(runtimeID)
+	if !ok {
+		return AgentRuntimeStatus{}, fmt.Errorf("%w: unknown agent runtime %q", ErrValidation, runtimeID)
+	}
+	if !spec.Installable || spec.NPMPackage == "" {
+		return AgentRuntimeStatus{}, fmt.Errorf("%w: runtime %q cannot be installed automatically via npm", ErrValidation, spec.ID)
+	}
+	if s.toolsDir == "" {
+		return AgentRuntimeStatus{}, fmt.Errorf("%w: managed tools directory is not configured", ErrValidation)
+	}
+	npmBin := s.npmBinary()
+	if _, err := exec.LookPath(npmBin); err != nil {
+		return AgentRuntimeStatus{}, fmt.Errorf("%w: npm is not installed in this environment", ErrValidation)
+	}
+
+	release, err := s.acquireRuntimeLock(spec.ID)
+	if err != nil {
+		return AgentRuntimeStatus{}, err
+	}
+	defer release()
+
+	if err := os.MkdirAll(s.toolsDir, 0o755); err != nil {
+		return AgentRuntimeStatus{}, fmt.Errorf("create tools directory: %w", err)
+	}
+
+	installCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	out, runErr := runNPM(installCtx, npmBin, "install", "--prefix", s.toolsDir, "--no-audit", "--no-fund", "--", spec.NPMPackage)
+	if runErr != nil {
+		reason := out
+		if len(reason) > 400 {
+			reason = reason[len(reason)-400:]
+		}
+		if reason == "" {
+			reason = runErr.Error()
+		}
+		if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+			ID:        uuid.NewString(),
+			ActorType: "user",
+			ActorID:   actor.Username,
+			Action:    "agent_runtime_install",
+			Result:    "error",
+			Reason:    spec.NPMPackage + ": " + reason,
+		}); auditErr != nil {
+			return AgentRuntimeStatus{}, fmt.Errorf("install %s failed (%s) and audit failed: %w", spec.Name, reason, auditErr)
+		}
+		return AgentRuntimeStatus{}, fmt.Errorf("%w: install %s failed: %s", ErrGitOperation, spec.Name, reason)
+	}
+
+	if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+		ID:        uuid.NewString(),
+		ActorType: "user",
+		ActorID:   actor.Username,
+		Action:    "agent_runtime_install",
+		Result:    "allowed",
+		Reason:    fmt.Sprintf("installed %s into %s", spec.NPMPackage, s.toolsDir),
+	}); auditErr != nil {
+		return AgentRuntimeStatus{}, fmt.Errorf("record runtime install audit: %w", auditErr)
+	}
+
+	_, keyMap, err := s.buildProviderKeyStatuses(ctx)
+	if err != nil {
+		return AgentRuntimeStatus{}, err
+	}
+	return s.buildRuntimeStatus(spec, keyMap), nil
+}
+
+// UninstallAgentRuntime removes a managed CLI from <data-dir>/tools (admin-only).
+func (s *Service) UninstallAgentRuntime(ctx context.Context, actor store.User, runtimeID string) (AgentRuntimeStatus, error) {
+	if actor.Role != "admin" {
+		return AgentRuntimeStatus{}, fmt.Errorf("%w: admin role required", ErrForbidden)
+	}
+	spec, ok := lookupRuntimeSpec(runtimeID)
+	if !ok {
+		return AgentRuntimeStatus{}, fmt.Errorf("%w: unknown agent runtime %q", ErrValidation, runtimeID)
+	}
+	if !spec.Installable || spec.NPMPackage == "" {
+		return AgentRuntimeStatus{}, fmt.Errorf("%w: runtime %q is not managed by Cadence", ErrValidation, spec.ID)
+	}
+	if s.toolsDir == "" {
+		return AgentRuntimeStatus{}, fmt.Errorf("%w: managed tools directory is not configured", ErrValidation)
+	}
+	npmBin := s.npmBinary()
+	if _, err := exec.LookPath(npmBin); err != nil {
+		return AgentRuntimeStatus{}, fmt.Errorf("%w: npm is not installed in this environment", ErrValidation)
+	}
+
+	release, err := s.acquireRuntimeLock(spec.ID)
+	if err != nil {
+		return AgentRuntimeStatus{}, err
+	}
+	defer release()
+
+	unCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	out, runErr := runNPM(unCtx, npmBin, "uninstall", "--prefix", s.toolsDir, "--no-audit", "--no-fund", "--", spec.NPMPackage)
+	if runErr != nil {
+		reason := out
+		if reason == "" {
+			reason = runErr.Error()
+		}
+		return AgentRuntimeStatus{}, fmt.Errorf("%w: uninstall %s failed: %s", ErrGitOperation, spec.Name, reason)
+	}
+
+	if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+		ID:        uuid.NewString(),
+		ActorType: "user",
+		ActorID:   actor.Username,
+		Action:    "agent_runtime_uninstall",
+		Result:    "allowed",
+		Reason:    fmt.Sprintf("uninstalled %s from %s", spec.NPMPackage, s.toolsDir),
+	}); auditErr != nil {
+		return AgentRuntimeStatus{}, fmt.Errorf("record runtime uninstall audit: %w", auditErr)
+	}
+
+	_, keyMap, err := s.buildProviderKeyStatuses(ctx)
+	if err != nil {
+		return AgentRuntimeStatus{}, err
+	}
+	return s.buildRuntimeStatus(spec, keyMap), nil
+}
+
+// SetProviderKey encrypts and stores an allowlisted LLM API key in SQLite
+// (admin-only, write-only — plaintext is never returned or logged).
+func (s *Service) SetProviderKey(ctx context.Context, actor store.User, envVar, rawKey string) (ProviderKeyStatus, error) {
+	if actor.Role != "admin" {
+		return ProviderKeyStatus{}, fmt.Errorf("%w: admin role required", ErrForbidden)
+	}
+	spec, ok := lookupProviderKeySpec(envVar)
+	if !ok {
+		return ProviderKeyStatus{}, fmt.Errorf("%w: unsupported provider key %q", ErrValidation, envVar)
+	}
+	trimmed := strings.TrimSpace(rawKey)
+	if trimmed == "" {
+		return ProviderKeyStatus{}, fmt.Errorf("%w: API key value is required", ErrValidation)
+	}
+	if len(s.encKey) != 32 {
+		return ProviderKeyStatus{}, fmt.Errorf("%w: credential encryption key not configured", ErrValidation)
+	}
+	enc, err := secret.Encrypt(trimmed, s.encKey)
+	if err != nil {
+		return ProviderKeyStatus{}, fmt.Errorf("encrypt provider key: %w", err)
+	}
+	saved, err := s.store.UpsertProviderCredential(ctx, store.ProviderCredential{
+		EnvVar:              spec.EnvVar,
+		CredentialEncrypted: enc,
+		UpdatedByUserID:     actor.ID,
+	})
+	if err != nil {
+		return ProviderKeyStatus{}, err
+	}
+	if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+		ID:        uuid.NewString(),
+		ActorType: "user",
+		ActorID:   actor.Username,
+		Action:    "provider_key_set",
+		Result:    "allowed",
+		Reason:    "stored encrypted credential for " + spec.EnvVar,
+	}); auditErr != nil {
+		return ProviderKeyStatus{}, fmt.Errorf("record provider key audit: %w", auditErr)
+	}
+
+	source := "vault"
+	if strings.TrimSpace(os.Getenv(spec.EnvVar)) != "" {
+		source = "env"
+	}
+	return ProviderKeyStatus{
+		EnvVar:     spec.EnvVar,
+		Label:      spec.Label,
+		Hint:       spec.Hint,
+		Source:     source,
+		Configured: true,
+		UpdatedAt:  saved.UpdatedAt,
+	}, nil
+}
+
+// DeleteProviderKey removes an encrypted provider key from Cadence's vault (admin-only).
+func (s *Service) DeleteProviderKey(ctx context.Context, actor store.User, envVar string) error {
+	if actor.Role != "admin" {
+		return fmt.Errorf("%w: admin role required", ErrForbidden)
+	}
+	spec, ok := lookupProviderKeySpec(envVar)
+	if !ok {
+		return fmt.Errorf("%w: unsupported provider key %q", ErrValidation, envVar)
+	}
+	if err := s.store.DeleteProviderCredential(ctx, spec.EnvVar); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.ErrNotFound
+		}
+		return err
+	}
+	if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+		ID:        uuid.NewString(),
+		ActorType: "user",
+		ActorID:   actor.Username,
+		Action:    "provider_key_delete",
+		Result:    "allowed",
+		Reason:    "removed stored credential for " + spec.EnvVar,
+	}); auditErr != nil {
+		return fmt.Errorf("record provider key delete audit: %w", auditErr)
+	}
+	return nil
+}

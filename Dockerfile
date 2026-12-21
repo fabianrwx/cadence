@@ -15,11 +15,17 @@ COPY . .
 COPY --from=web-builder /src/web/dist ./web/dist
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/cadence ./cmd/cadence
 
-# Stage 3: Minimal non-root runtime image (control plane + git)
-FROM alpine:3.21
-RUN apk add --no-cache ca-certificates git tzdata \
-    && adduser -D -u 10001 cadence \
-    && mkdir -p /data && chown cadence:cadence /data
+# Stage 3: Non-root Debian slim runtime (glibc + Node.js + git for headless agent CLIs)
+FROM node:22-bookworm-slim
+ARG INSTALL_CLIS=""
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git curl tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && if [ -n "$INSTALL_CLIS" ]; then npm install -g --no-audit --no-fund $INSTALL_CLIS; fi \
+    && groupadd --gid 10001 cadence \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /bin/sh cadence \
+    && mkdir -p /data/repos /data/tools && chown -R cadence:cadence /data
 
 COPY --from=go-builder /out/cadence /usr/local/bin/cadence
 

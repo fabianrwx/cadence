@@ -41,10 +41,15 @@ type Service struct {
 	bus              *events.Bus
 	encKey           []byte
 	reposDir         string
+	toolsDir         string
+	npmCommand       string
 	managedReposOnly bool
 
 	setupMu        sync.Mutex
 	setupTokenHash string
+
+	installMu  sync.Mutex
+	installing map[string]bool
 }
 
 // New creates a shared Service instance.
