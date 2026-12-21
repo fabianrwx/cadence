@@ -83,7 +83,7 @@ ENV npm_config_cache=/data/cache/npm
 ENV PATH="/data/mise/shims:/data/tools/node_modules/.bin:/data/go/bin:${PATH}"
 ENV PORT=8080
 EXPOSE 8080
-VOLUME ["/data"]
+# Mount persistent storage at /data via your container runtime or compose file.
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -sf http://127.0.0.1:${PORT:-8080}/api/healthz || exit 1
