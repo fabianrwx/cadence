@@ -21,11 +21,18 @@ if [ "$(id -u)" = "0" ]; then
     "$DATA_DIR/cache/cargo" \
     "$DATA_DIR/cache/rustup" \
     "$DATA_DIR/cache/uv" \
-    "$DATA_DIR/cache/npm"
+    "$DATA_DIR/cache/npm" \
+    "$DATA_DIR/cache/gemini"
 
   chown cadence:cadence "$DATA_DIR"
   find "$DATA_DIR" -mindepth 1 -maxdepth 2 ! -name 'lost+found' \( ! -user cadence -o ! -group cadence \) \
     -exec chown -R cadence:cadence {} + 2>/dev/null || chown -R cadence:cadence "$DATA_DIR"
+
+  # Persist Gemini CLI session state on /data so --resume survives container restarts.
+  if [ ! -e /home/cadence/.gemini ]; then
+    ln -s "$DATA_DIR/cache/gemini" /home/cadence/.gemini
+    chown -h cadence:cadence /home/cadence/.gemini
+  fi
 
   export HOME="/home/cadence"
   export USER="cadence"

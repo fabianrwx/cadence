@@ -189,6 +189,9 @@ func BuildCommand(req RunRequest) (string, []string, error) {
 		if req.Model != "" {
 			args = append(args, "--model", req.Model)
 		}
+		if req.ResumeID != "" {
+			args = append(args, "--resume", req.ResumeID)
+		}
 		return bin, args, nil
 
 	case "codex":
@@ -276,6 +279,20 @@ func ParseStreamLine(provider, line string) []StreamEvent {
 	}
 
 	switch evType {
+	case "init":
+		// Gemini CLI stream-json session initialization envelope.
+		model := strVal(obj, "model")
+		label := "Session initialized"
+		if model != "" {
+			label = fmt.Sprintf("Session initialized (%s)", model)
+		}
+		return []StreamEvent{{
+			Kind:      "status",
+			Text:      label,
+			SessionID: sessionID,
+			Raw:       obj,
+		}}
+
 	case "system":
 		return []StreamEvent{{
 			Kind:      "status",
@@ -410,6 +427,9 @@ func ParseStreamLine(provider, line string) []StreamEvent {
 		}}
 
 	case "message":
+		if strings.EqualFold(strVal(obj, "role"), "user") {
+			return nil
+		}
 		if txt := strings.TrimSpace(firstNonEmpty(strVal(obj, "content"), strVal(obj, "text"))); txt != "" {
 			return []StreamEvent{{Kind: "message", Text: txt, SessionID: sessionID}}
 		}
@@ -483,6 +503,9 @@ func parseUsageMap(m map[string]any, cost float64, sessionID string) (StreamEven
 	}
 	if cache == 0 {
 		cache = int64Val(m, "cacheRead")
+	}
+	if cache == 0 {
+		cache = int64Val(m, "cached")
 	}
 	if in == 0 && out == 0 && cache == 0 && cost == 0 {
 		return StreamEvent{}, false

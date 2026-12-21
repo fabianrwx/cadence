@@ -270,3 +270,173 @@ func TestParseStreamLinePiJSONEvents(t *testing.T) {
 		t.Fatalf("unexpected Pi usage event: %+v", msgEvs[0])
 	}
 }
+
+func TestGeminiStreamParsingResumeAndMCPSettings(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "AIza-test-key")
+
+	// 1. Verify BuildCommand includes --model and --resume for gemini.
+	bin, args, err := BuildCommand(RunRequest{
+		Provider: "gemini",
+		Model:    "gemini-2.5-pro",
+		Prompt:   "Fix bug",
+		ResumeID: "gem-sess-7",
+	})
+	if err != nil || bin != "gemini" {
+		t.Fatalf("BuildCommand(gemini): bin=%q err=%v", bin, err)
+	}
+	joinedArgs := strings.Join(args, " ")
+	for _, want := range []string{"-p Fix bug", "--output-format stream-json", "--yolo", "--model gemini-2.5-pro", "--resume gem-sess-7"} {
+		if !strings.Contains(joinedArgs, want) {
+			t.Fatalf("expected %q in gemini args %q", want, joinedArgs)
+		}
+	}
+
+	// 2. Verify Gemini stream-json parsing: init, skip user echo, assistant message, cached stats.
+	initEvs := ParseStreamLine("gemini", `{"type":"init","session_id":"gem-sess-1","model":"gemini-2.5-pro"}`)
+	if len(initEvs) != 1 || initEvs[0].Kind != "status" || initEvs[0].SessionID != "gem-sess-1" || !strings.Contains(initEvs[0].Text, "gemini-2.5-pro") {
+		t.Fatalf("unexpected gemini init event: %+v", initEvs)
+	}
+	if userEcho := ParseStreamLine("gemini", `{"type":"message","role":"user","content":"huge prompt echo"}`); len(userEcho) != 0 {
+		t.Fatalf("expected user role message echo to be ignored, got %+v", userEcho)
+	}
+	asstEvs := ParseStreamLine("gemini", `{"type":"message","role":"assistant","content":"Done fixing bug."}`)
+	if len(asstEvs) != 1 || asstEvs[0].Kind != "message" || asstEvs[0].Text != "Done fixing bug." {
+		t.Fatalf("unexpected gemini assistant message: %+v", asstEvs)
+	}
+	resEvs := ParseStreamLine("gemini", `{"type":"result","session_id":"gem-sess-1","stats":{"input_tokens":2000,"output_tokens":450,"cached":1500}}`)
+	if len(resEvs) != 1 || resEvs[0].Kind != "usage" || resEvs[0].TokensIn != 2000 || resEvs[0].TokensOut != 450 || resEvs[0].CacheReadTokens != 1500 {
+		t.Fatalf("expected gemini cached token stats parsed, got %+v", resEvs)
+	}
+
+	// 3. End-to-end Manager.Dispatch verifies GEMINI_CLI_TRUST_WORKSPACE=true,
+	//    .gemini/settings.json merge with mode 0600, and --resume on second run.
+	ctx := context.Background()
+	tmp := t.TempDir()
+	projRoot := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(filepath.Join(projRoot, ".gemini"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Existing .mcp.json so Manager extracts CADENCE_MCP_URL & CADENCE_MCP_TOKEN.
+	mcpJSON := `{"mcpServers":{"cadence":{"command":"cadence","args":["mcp","--url","http://127.0.0.1:8080/mcp","--token","tok-gem-123"]}}}`
+	if err := os.WriteFile(filepath.Join(projRoot, ".mcp.json"), []byte(mcpJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-existing .gemini/settings.json with another server & custom setting that must be preserved.
+	if err := os.WriteFile(filepath.Join(projRoot, ".gemini", "settings.json"), []byte(`{"theme":"dark","mcpServers":{"other":{"url":"http://example.com"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	toolsDir := filepath.Join(tmp, "tools")
+	binDir := filepath.Join(toolsDir, "node_modules", ".bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	capturePath := filepath.Join(tmp, "gemini-capture.txt")
+	fakeGemini := filepath.Join(binDir, "gemini")
+	script := "#!/bin/sh\nprintf 'TRUST=%s ARGS=%s\\n' \"$GEMINI_CLI_TRUST_WORKSPACE\" \"$*\" >> " + capturePath + "\necho '{\"type\":\"init\",\"session_id\":\"gem-live-99\",\"model\":\"gemini-2.5-pro\"}'\necho '{\"type\":\"result\",\"session_id\":\"gem-live-99\",\"stats\":{\"input_tokens\":100,\"output_tokens\":25,\"cached\":80}}'\n"
+	if err := os.WriteFile(fakeGemini, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "cadence.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	key, _ := secret.DeriveKey("gemini-test")
+	bus := events.NewBus()
+	svc := service.New(st, bus, key)
+	u, _ := svc.EnsureLocalUser(ctx)
+
+	proj, err := svc.CreateProject(ctx, service.CreateProjectInput{Key: "GEM", Name: "Gemini Test", RootDir: projRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := st.CreateAgent(ctx, store.Agent{
+		ID:         uuid.NewString(),
+		ProjectID:  proj.ID,
+		Name:       "Gemini Dev",
+		Handle:     "gemini-dev",
+		Provider:   "gemini",
+		CLICommand: "gemini",
+		Model:      "gemini-2.5-pro",
+		Role:       domain.RoleDeveloper,
+		Enabled:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	iss, err := svc.CreateIssue(ctx, proj.Key, u.ID, service.CreateIssueInput{
+		Title:           "Test Gemini MCP and Resume",
+		Status:          domain.StatusTodo,
+		AssignedAgentID: ag.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(st, bus, NewLocalExecRunner())
+	mgr.SetToolsDir(toolsDir)
+	ch, unsub := bus.Subscribe(proj.ID)
+	defer unsub()
+
+	waitFinish := func(runID string) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case ev := <-ch:
+				if ev.Type == "run.finished" && ev.EntityID == runID {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for run %s", runID)
+			}
+		}
+	}
+
+	run1, err := mgr.Dispatch(ctx, DispatchInput{ProjectKey: proj.Key, IssueKey: iss.Key, Kind: "implement", Prompt: "First run"})
+	if err != nil {
+		t.Fatalf("Dispatch 1: %v", err)
+	}
+	waitFinish(run1.ID)
+
+	// Verify .gemini/settings.json has mode 0600, preserved existing settings, and wired cadence MCP.
+	settingsPath := filepath.Join(projRoot, ".gemini", "settings.json")
+	info, err := os.Stat(settingsPath)
+	if err != nil {
+		t.Fatalf("stat .gemini/settings.json: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected 0600 perms on .gemini/settings.json, got %o", perm)
+	}
+	rawSettings, _ := os.ReadFile(settingsPath)
+	sStr := string(rawSettings)
+	for _, want := range []string{`"theme": "dark"`, `"other"`, `"http://127.0.0.1:8080/mcp"`, `"Bearer tok-gem-123"`, `"trust": true`} {
+		if !strings.Contains(sStr, want) {
+			t.Fatalf("expected %q in .gemini/settings.json, got:\n%s", want, sStr)
+		}
+	}
+
+	// Second dispatch with ResumeLast: true must pass --resume gem-live-99.
+	run2, err := mgr.Dispatch(ctx, DispatchInput{ProjectKey: proj.Key, IssueKey: iss.Key, Kind: "directive", Prompt: "Add another test", ResumeLast: true})
+	if err != nil {
+		t.Fatalf("Dispatch 2: %v", err)
+	}
+	waitFinish(run2.ID)
+
+	captured, err := os.ReadFile(capturePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(captured)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 captured invocations, got %d: %s", len(lines), string(captured))
+	}
+	if !strings.Contains(lines[0], "TRUST=true") {
+		t.Fatalf("expected GEMINI_CLI_TRUST_WORKSPACE=true on run 1, got: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], "--resume gem-live-99") {
+		t.Fatalf("expected --resume gem-live-99 on run 2, got: %s", lines[1])
+	}
+}

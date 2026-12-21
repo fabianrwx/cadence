@@ -26,7 +26,7 @@ Admins manage runtimes from **Step 2 of First-Run Setup** or anytime via **Runti
 | Runtime ID | Display Name | Binary | Managed npm Package | Required API Key Env Var(s) | Headless Invocation |
 |---|---|---|---|---|---|
 | `claude` | **Claude Code** | `claude` | `@anthropic-ai/claude-code` | `ANTHROPIC_API_KEY` | `claude -p <prompt> --output-format stream-json --verbose --dangerously-skip-permissions [--model] [--resume] [--mcp-config]` |
-| `gemini` | **Gemini CLI** | `gemini` | `@google/gemini-cli` | `GEMINI_API_KEY` | `gemini -p <prompt> --output-format stream-json --yolo [--model]` |
+| `gemini` | **Gemini CLI** | `gemini` | `@google/gemini-cli` | `GEMINI_API_KEY` | `gemini -p <prompt> --output-format stream-json --yolo [--model] [--resume]` (+ auto `.gemini/settings.json` MCP config) |
 | `codex` | **OpenAI Codex CLI** | `codex` | `@openai/codex` | `OPENAI_API_KEY` | `codex exec --json --full-auto [--model] <prompt>` |
 | `pi` | **Pi Coding Agent** | `pi` | `@mariozechner/pi-coding-agent` | Any 1 of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` | `pi -p --mode json [--model] <prompt>` |
 | `agy` | **Antigravity CLI** | `agy` | *(Host-detected on `PATH`)* | Local Antigravity account sign-in (or `GEMINI_API_KEY`) | `agy -p <prompt> --output-format stream-json --dangerously-skip-permissions [--model] [--resume]` |

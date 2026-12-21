@@ -255,12 +255,13 @@ func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRu
 		kind = "implement"
 	}
 
-	// Optionally resume previous CLI session on this issue for rework / directives.
+	// Optionally resume previous CLI session on this issue for rework / directives
+	// (only when the provider matches so switching providers never replays foreign session IDs).
 	var resumeID string
 	if in.ResumeLast {
 		if prevRuns, err := m.store.ListRunsByIssue(ctx, iss.ID); err == nil {
 			for _, pr := range prevRuns {
-				if pr.AgentID == ag.ID && pr.CLISessionID != "" {
+				if pr.AgentID == ag.ID && strings.EqualFold(pr.Provider, ag.Provider) && pr.CLISessionID != "" {
 					resumeID = pr.CLISessionID
 					break
 				}
@@ -352,6 +353,12 @@ func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRu
 	}
 	if mcpURL != "" && mcpToken != "" {
 		extraEnv = append(extraEnv, "CADENCE_MCP_URL="+mcpURL, "CADENCE_MCP_TOKEN="+mcpToken)
+	}
+	if strings.EqualFold(ag.Provider, "gemini") {
+		extraEnv = append(extraEnv, "GEMINI_CLI_TRUST_WORKSPACE=true")
+		if mcpURL != "" && mcpToken != "" && workDir != "" {
+			_ = ensureGeminiMCPSettings(ctx, proj.RootDir, workDir, mcpURL, mcpToken)
+		}
 	}
 
 	m.mu.Lock()
@@ -672,4 +679,68 @@ func extractCadenceMCPFromConfig(raw []byte) (endpoint, token string) {
 		}
 	}
 	return endpoint, token
+}
+
+// ensureGeminiMCPSettings merges Cadence's project MCP server entry into
+// <workDir>/.gemini/settings.json (mode 0600, atomic rename) and excludes it
+// via .git/info/exclude so Gemini CLI gets all 13 Cadence MCP tools without
+// dirtying git status or clobbering existing project Gemini settings.
+func ensureGeminiMCPSettings(ctx context.Context, repoRoot, workDir, mcpURL, mcpToken string) error {
+	if repoRoot != "" {
+		_ = vcs.EnsureLocalExclude(ctx, repoRoot, ".gemini/settings.json")
+	}
+	geminiDir := filepath.Join(workDir, ".gemini")
+	if err := os.MkdirAll(geminiDir, 0o700); err != nil {
+		return err
+	}
+	settingsPath := filepath.Join(geminiDir, "settings.json")
+
+	doc := make(map[string]any)
+	if raw, err := os.ReadFile(settingsPath); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+		_ = json.Unmarshal(raw, &doc)
+	}
+	servers, ok := doc["mcpServers"].(map[string]any)
+	if !ok || servers == nil {
+		servers = make(map[string]any)
+	}
+	servers["cadence"] = map[string]any{
+		"url":  mcpURL,
+		"type": "http",
+		"headers": map[string]string{
+			"Authorization": "Bearer " + mcpToken,
+		},
+		"trust": true,
+	}
+	doc["mcpServers"] = servers
+
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+
+	tmp, err := os.CreateTemp(geminiDir, ".settings.json.*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, settingsPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
