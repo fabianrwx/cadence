@@ -75,7 +75,7 @@ func main() {
 			log.Fatal(err)
 		}
 	default:
-		fmt.Fprintf(os.Stderr, "usage: cadence <serve|init-user|backup|mcp|git-credential|rotate-key|self-test> [flags]\n")
+		fmt.Fprintf(os.Stderr, "usage: cadence <serve|init-user|backup|mcp|git-credential|rotate-key|self-test|version> [flags]\n")
 		os.Exit(2)
 	}
 }

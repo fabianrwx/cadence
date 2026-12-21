@@ -84,17 +84,13 @@ Open **http://127.0.0.1:8080**.
 Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images publish to GHCR on every release tag (`ghcr.io/fabianrwx/cadence:latest`), or you can build locally from [Dockerfile](Dockerfile). The container ships a non-root `node:22-bookworm-slim` runtime pre-configured for team mode (`CADENCE_AUTH_MODE=team`, `CADENCE_COOKIE_SECURE=true`, `CADENCE_TRUST_PROXY=true`, `CADENCE_DATA_DIR=/data`, automatic `$PORT` binding, and `HEALTHCHECK`).
 
 ```bash
-# Run the published container image (or build locally with `docker build -t cadence:latest .`):
-docker run -d \
-  --name cadence \
-  -p 8080:8080 \
-  -v cadence-data:/data \
-  -e CADENCE_CREDENTIAL_KEY="$(openssl rand -base64 32)" \
-  -e CADENCE_COOKIE_SECURE=false \
-  ghcr.io/fabianrwx/cadence:latest
+# Quickest self-hosted setup with Docker Compose:
+cp .env.example .env
+# Edit .env to set CADENCE_CREDENTIAL_KEY="$(openssl rand -base64 32)"
+docker compose up -d
 
 # View the one-time admin setup token printed at startup:
-docker logs cadence
+docker compose logs cadence
 ```
 
 Prebuilt static binaries (`linux`/`darwin`, `amd64`/`arm64`) with `checksums.txt` are also attached to every [GitHub Release](https://github.com/fabianrwx/cadence/releases).
@@ -138,3 +134,9 @@ CGO_ENABLED=0 go build ./...
 ```
 
 See [AGENTS.md](AGENTS.md) for the **Analyze → Build → Harden → Test** engineering standard and [SECURITY_THREAT_MODEL.md](SECURITY_THREAT_MODEL.md) for security invariants.
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

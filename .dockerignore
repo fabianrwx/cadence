@@ -7,3 +7,5 @@ web/node_modules/
 *.db-shm
 credential.key
 .env
+.worktrees/
+docs/screenshots/
