@@ -8,12 +8,13 @@ RUN npm run build
 
 # Stage 2: Build static Go binary (CGO_ENABLED=0)
 FROM golang:1.27-alpine AS go-builder
+ARG VERSION=dev
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 COPY --from=web-builder /src/web/dist ./web/dist
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/cadence ./cmd/cadence
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/cadence ./cmd/cadence
 
 # Stage 3: Non-root Debian slim runtime (glibc + Node.js + git for headless agent CLIs)
 FROM node:22-bookworm-slim

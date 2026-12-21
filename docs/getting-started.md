@@ -57,9 +57,12 @@ The included [Dockerfile](../Dockerfile) builds a multi-stage `node:22-bookworm-
 | `CADENCE_COOKIE_SECURE` | `true` | Marks session cookies `Secure` (set `false` only for plain-HTTP localhost testing). |
 | `PORT` | `8080` | Automatically binds `0.0.0.0:$PORT` on platforms that inject `PORT` dynamically. |
 
-### Build & Run with Docker
+### Pull Published Image or Build with Docker
 ```bash
-# Build the image
+# Option 1: Pull the prebuilt multi-arch image from GHCR (published on v* releases)
+docker pull ghcr.io/fabianrwx/cadence:latest
+
+# Option 2: Build locally from source
 docker build -t cadence:latest .
 
 # (Optional) Pre-bake coding CLIs into the image at build time:
@@ -77,7 +80,7 @@ docker run -d \
   -v cadence-data:/data \
   -e CADENCE_CREDENTIAL_KEY="<your-generated-key>" \
   -e CADENCE_COOKIE_SECURE=false \
-  cadence:latest
+  ghcr.io/fabianrwx/cadence:latest
 ```
 
 > **Production container checklist:**

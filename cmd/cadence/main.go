@@ -33,6 +33,8 @@ import (
 	"github.com/fabianrwx/cadence/web"
 )
 
+var version = "dev"
+
 func main() {
 	if len(os.Args) < 2 {
 		if err := runServe(nil); err != nil {
@@ -42,6 +44,8 @@ func main() {
 	}
 
 	switch os.Args[1] {
+	case "version", "--version", "-v":
+		fmt.Printf("cadence %s\n", version)
 	case "serve":
 		if err := runServe(os.Args[2:]); err != nil {
 			log.Fatal(err)

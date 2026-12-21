@@ -81,22 +81,23 @@ CGO_ENABLED=0 go build -o bin/cadence ./cmd/cadence
 Open **http://127.0.0.1:8080**.
 
 ### 2. Multi-User Team Mode (Docker / Container)
-The [Dockerfile](Dockerfile) ships a non-root `node:22-bookworm-slim` image pre-configured for team mode (`CADENCE_AUTH_MODE=team`, `CADENCE_COOKIE_SECURE=true`, `CADENCE_DATA_DIR=/data`, automatic `$PORT` binding).
+Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images publish to GHCR on every release tag (`ghcr.io/fabianrwx/cadence:latest`), or you can build locally from [Dockerfile](Dockerfile). The container ships a non-root `node:22-bookworm-slim` runtime pre-configured for team mode (`CADENCE_AUTH_MODE=team`, `CADENCE_COOKIE_SECURE=true`, `CADENCE_TRUST_PROXY=true`, `CADENCE_DATA_DIR=/data`, automatic `$PORT` binding, and `HEALTHCHECK`).
 
 ```bash
-docker build -t cadence:latest .
-
+# Run the published container image (or build locally with `docker build -t cadence:latest .`):
 docker run -d \
   --name cadence \
   -p 8080:8080 \
   -v cadence-data:/data \
   -e CADENCE_CREDENTIAL_KEY="$(openssl rand -base64 32)" \
   -e CADENCE_COOKIE_SECURE=false \
-  cadence:latest
+  ghcr.io/fabianrwx/cadence:latest
 
 # View the one-time admin setup token printed at startup:
 docker logs cadence
 ```
+
+Prebuilt static binaries (`linux`/`darwin`, `amd64`/`arm64`) with `checksums.txt` are also attached to every [GitHub Release](https://github.com/fabianrwx/cadence/releases).
 
 1. Open Cadence in your browser, paste the **One-time admin setup token** from the container/terminal logs, and create your admin account.
 2. In **Step 2**, click **Install CLI** for any coding agent CLIs you want (**Claude Code**, **Gemini CLI**, **OpenAI Codex**, **Pi**) and verify/save API keys (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`).
