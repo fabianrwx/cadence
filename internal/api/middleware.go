@@ -36,6 +36,7 @@ const (
 type Config struct {
 	AuthMode     AuthMode
 	CookieSecure bool
+	TrustProxy   bool
 	SessionTTL   time.Duration
 	Runs         *runner.Manager
 	Reconciler   *reconciler.Reconciler
@@ -73,12 +74,15 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// loginLimiter is a simple per-IP fixed-window rate limiter protecting POST /api/auth/login.
+// loginLimiter is a per-IP fixed-window rate limiter protecting public auth
+// endpoints, with bounded memory pruning and optional trusted-proxy IP extraction.
 type loginLimiter struct {
-	mu      sync.Mutex
-	buckets map[string]*rateBucket
-	limit   int
-	window  time.Duration
+	mu         sync.Mutex
+	buckets    map[string]*rateBucket
+	limit      int
+	window     time.Duration
+	trustProxy bool
+	lastPrune  time.Time
 }
 
 type rateBucket struct {
@@ -86,22 +90,49 @@ type rateBucket struct {
 	resetAt time.Time
 }
 
-func newLoginLimiter(limit int, window time.Duration) *loginLimiter {
+func newLoginLimiter(limit int, window time.Duration, trustProxy bool) *loginLimiter {
 	return &loginLimiter{
-		buckets: make(map[string]*rateBucket),
-		limit:   limit,
-		window:  window,
+		buckets:    make(map[string]*rateBucket),
+		limit:      limit,
+		window:     window,
+		trustProxy: trustProxy,
+		lastPrune:  time.Now(),
 	}
 }
 
-func (l *loginLimiter) Allow(r *http.Request) bool {
-	ip := r.RemoteAddr
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		ip = host
+func extractClientIP(r *http.Request, trustProxy bool) string {
+	if trustProxy {
+		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+			return cf
+		}
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			if first, _, _ := strings.Cut(xff, ","); strings.TrimSpace(first) != "" {
+				return strings.TrimSpace(first)
+			}
+		}
+		if xr := strings.TrimSpace(r.Header.Get("X-Real-IP")); xr != "" {
+			return xr
+		}
 	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func (l *loginLimiter) Allow(r *http.Request) bool {
+	ip := extractClientIP(r, l.trustProxy)
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if len(l.buckets) > 256 || now.Sub(l.lastPrune) > l.window {
+		for k, b := range l.buckets {
+			if now.After(b.resetAt) {
+				delete(l.buckets, k)
+			}
+		}
+		l.lastPrune = now
+	}
 	b, ok := l.buckets[ip]
 	if !ok || now.After(b.resetAt) {
 		l.buckets[ip] = &rateBucket{count: 1, resetAt: now.Add(l.window)}

@@ -32,6 +32,7 @@ All state lives inside `CADENCE_DATA_DIR` (defaults to `~/.config/cadence` local
 | `PORT` | *(unset; `8080` in Docker)* | Standard container port env var. When set (and `CADENCE_ADDR` / `--addr` are not set), Cadence binds `0.0.0.0:$PORT`. |
 | `CADENCE_AUTH_MODE` | `local` (`team` in Docker) | `local` (single-user localhost) or `team` (multi-user sessions + startup setup token + managed clone path enforcement). |
 | `CADENCE_COOKIE_SECURE` | `false` (`true` in Docker) | Sets the `Secure` attribute on session cookies (`1`/`true`/`yes`/`on`). Keep enabled behind HTTPS. |
+| `CADENCE_TRUST_PROXY` | `false` (`true` in Docker) | Extracts per-client IP from `CF-Connecting-IP` / `X-Forwarded-For` / `X-Real-IP` for login rate limiting behind reverse proxies. |
 
 ### Encryption & Git Security
 | Variable | Default | Description |

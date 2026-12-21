@@ -6,14 +6,16 @@ import {
   CheckCircle2,
   FolderGit2,
   GitMerge,
+  Pencil,
   Plus,
   RefreshCw,
   ShieldCheck,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react'
 import { api } from '../api'
-import type { Agent, AgentPreset, AutonomyMode, Issue, Project } from '../types'
+import type { Agent, AgentPreset, AgentRole, AutonomyMode, Discipline, Issue, Project } from '../types'
 import { AgentAvatar, IssueTypeIcon, MergeBadge, StatusLozenge } from './Badges'
 
 // --- 1. Needs Review / Triage Inbox ---
@@ -227,9 +229,22 @@ export function DeliveryView({
 
 // --- 3. Agents Fleet Roster ---
 
-export function AgentsView({ projectKey, agents }: { projectKey: string; agents: Agent[] }) {
+export function AgentsView({
+  projectKey,
+  agents,
+  canManage = true,
+}: {
+  projectKey: string
+  agents: Agent[]
+  canManage?: boolean
+}) {
   const qc = useQueryClient()
   const [showPresets, setShowPresets] = useState(false)
+  const [editingAgent, setEditingAgent] = useState<Agent | 'new' | null>(null)
+  const [bulkProvider, setBulkProvider] = useState('claude')
+  const [bulkModel, setBulkModel] = useState('')
+  const [bannerMsg, setBannerMsg] = useState('')
+  const [errMsg, setErrMsg] = useState('')
   const presetsQuery = useQuery({
     queryKey: ['agent-presets'],
     queryFn: api.listAgentPresets,
@@ -250,38 +265,128 @@ export function AgentsView({ projectKey, agents }: { projectKey: string; agents:
         avatar_color: p.avatar_color,
         system_prompt: p.system_prompt,
       }),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['agents', projectKey] }),
+    onSuccess: () => {
+      setErrMsg('')
+      void qc.invalidateQueries({ queryKey: ['agents', projectKey] })
+    },
+    onError: (e: Error) => setErrMsg(e.message),
   })
 
   const toggleMut = useMutation({
     mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
       api.updateAgent(projectKey, id, { enabled }),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['agents', projectKey] }),
+    onSuccess: () => {
+      setErrMsg('')
+      void qc.invalidateQueries({ queryKey: ['agents', projectKey] })
+    },
+    onError: (e: Error) => setErrMsg(e.message),
+  })
+
+  const bulkSwitchMut = useMutation({
+    mutationFn: () => api.bulkSwitchAgentProvider(projectKey, bulkProvider, bulkModel.trim()),
+    onSuccess: (res) => {
+      setErrMsg('')
+      setBannerMsg(`Switched ${res.updated} agent(s) to ${res.provider}${bulkModel.trim() ? ` (${bulkModel.trim()})` : ''}.`)
+      void qc.invalidateQueries({ queryKey: ['agents', projectKey] })
+      setTimeout(() => setBannerMsg(''), 3500)
+    },
+    onError: (e: Error) => setErrMsg(e.message),
   })
 
   const deleteMut = useMutation({
     mutationFn: (id: string) => api.deleteAgent(projectKey, id),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['agents', projectKey] }),
+    onSuccess: () => {
+      setErrMsg('')
+      void qc.invalidateQueries({ queryKey: ['agents', projectKey] })
+    },
+    onError: (e: Error) => setErrMsg(e.message),
   })
 
   const existingHandles = new Set(agents.map((a) => a.handle.toLowerCase()))
 
   return (
-    <div className="p-6 space-y-6 overflow-y-auto h-full max-w-6xl">
-      <div className="flex items-center justify-between">
+    <div className="p-6 space-y-5 overflow-y-auto h-full max-w-6xl">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-lg font-bold text-[var(--text-primary)]">Agent Fleet</h1>
           <p className="text-xs text-[var(--text-muted)]">
             Autonomous teammates executing via native headless CLI runners. Tag any agent with <code>@handle</code> in an issue comment to direct them.
           </p>
         </div>
-        <button
-          onClick={() => setShowPresets((v) => !v)}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold bg-[var(--brand)] text-white hover:bg-[var(--brand-hover)]"
-        >
-          <Sparkles className="w-3.5 h-3.5" /> {showPresets ? 'Hide Presets' : 'Hire from Presets'}
-        </button>
+        {canManage && (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setEditingAgent('new')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold border border-[var(--border-strong)] bg-[var(--bg-card)] hover:border-[var(--brand)] text-[var(--text-primary)]"
+            >
+              <Plus className="w-3.5 h-3.5" /> New Agent
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowPresets((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold bg-[var(--brand)] text-white hover:bg-[var(--brand-hover)]"
+            >
+              <Sparkles className="w-3.5 h-3.5" /> {showPresets ? 'Hide Presets' : 'Hire from Presets'}
+            </button>
+          </div>
+        )}
       </div>
+
+      {bannerMsg && (
+        <div className="p-2.5 rounded border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 text-xs font-semibold">
+          {bannerMsg}
+        </div>
+      )}
+      {errMsg && (
+        <div className="p-2.5 rounded border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300 text-xs">
+          {errMsg}
+        </div>
+      )}
+
+      {canManage && agents.length > 0 && (
+        <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div>
+            <div className="font-bold text-[var(--text-primary)]">Quick Fleet Provider Switch</div>
+            <div className="text-[11px] text-[var(--text-muted)]">
+              Switch all {agents.length} project agents to one installed CLI provider (and optional model) in one click.
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              id="bulk-agent-provider"
+              name="bulk_provider"
+              aria-label="Bulk switch provider"
+              value={bulkProvider}
+              onChange={(e) => setBulkProvider(e.target.value)}
+              className="px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-semibold"
+            >
+              <option value="claude">Claude Code (claude)</option>
+              <option value="gemini">Gemini CLI (gemini)</option>
+              <option value="codex">OpenAI Codex (codex)</option>
+              <option value="pi">Pi Coding Agent (pi)</option>
+              <option value="agy">Antigravity (agy)</option>
+            </select>
+            <input
+              id="bulk-agent-model"
+              name="bulk_model"
+              aria-label="Optional model for all agents"
+              value={bulkModel}
+              onChange={(e) => setBulkModel(e.target.value)}
+              placeholder="Optional model (blank = CLI default)"
+              className="w-56 font-mono text-[11px] px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
+            />
+            <button
+              type="button"
+              disabled={bulkSwitchMut.isPending}
+              onClick={() => bulkSwitchMut.mutate()}
+              className="px-3 py-1.5 rounded bg-[var(--brand)] text-white font-semibold hover:bg-[var(--brand-hover)] disabled:opacity-40"
+            >
+              {bulkSwitchMut.isPending ? 'Switching...' : 'Apply to All'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {showPresets && (
         <div className="rounded-md border border-[var(--brand)]/40 bg-[var(--brand-soft)]/20 p-4 space-y-3">
@@ -333,14 +438,28 @@ export function AgentsView({ projectKey, agents }: { projectKey: string; agents:
                   <div className="text-xs font-mono text-[var(--brand)]">@{a.handle}</div>
                 </div>
               </div>
-              <button
-                onClick={() => {
-                  if (window.confirm(`Remove ${a.name} from project?`)) deleteMut.mutate(a.id)
-                }}
-                className="text-[var(--text-muted)] hover:text-red-600 p-1"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
+              {canManage && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    title={`Edit ${a.name}`}
+                    onClick={() => setEditingAgent(a)}
+                    className="text-[var(--text-muted)] hover:text-[var(--brand)] p-1"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    title={`Remove ${a.name}`}
+                    onClick={() => {
+                      if (window.confirm(`Remove ${a.name} from project?`)) deleteMut.mutate(a.id)
+                    }}
+                    className="text-[var(--text-muted)] hover:text-red-600 p-1"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap gap-1.5 text-[10px] font-bold uppercase">
@@ -362,6 +481,7 @@ export function AgentsView({ projectKey, agents }: { projectKey: string; agents:
               <label className="inline-flex items-center gap-1.5 cursor-pointer text-[11px] font-medium">
                 <input
                   type="checkbox"
+                  disabled={!canManage}
                   checked={a.enabled}
                   onChange={(e) => toggleMut.mutate({ id: a.id, enabled: e.target.checked })}
                   className="accent-[var(--brand)]"
@@ -372,6 +492,255 @@ export function AgentsView({ projectKey, agents }: { projectKey: string; agents:
           </div>
         ))}
       </div>
+
+      {editingAgent && (
+        <AgentEditorModal
+          projectKey={projectKey}
+          agent={editingAgent === 'new' ? null : editingAgent}
+          onClose={() => setEditingAgent(null)}
+        />
+      )}
+    </div>
+  )
+}
+
+function AgentEditorModal({
+  projectKey,
+  agent,
+  onClose,
+}: {
+  projectKey: string
+  agent: Agent | null
+  onClose: () => void
+}) {
+  const qc = useQueryClient()
+  const [name, setName] = useState(agent?.name ?? '')
+  const [handle, setHandle] = useState(agent?.handle ?? '')
+  const [provider, setProvider] = useState(agent?.provider ?? 'claude')
+  const [model, setModel] = useState(agent?.model ?? '')
+  const [cliCommand, setCliCommand] = useState(agent?.cli_command ?? 'claude')
+  const [role, setRole] = useState<AgentRole>(agent?.role ?? 'developer')
+  const [discipline, setDiscipline] = useState<Discipline>(agent?.discipline ?? 'fullstack')
+  const [effortTier, setEffortTier] = useState(agent?.effort_tier ?? 'medium')
+  const [systemPrompt, setSystemPrompt] = useState(agent?.system_prompt ?? '')
+  const [errMsg, setErrMsg] = useState('')
+
+  const saveMut = useMutation({
+    mutationFn: () => {
+      const payload = {
+        name: name.trim(),
+        handle: handle.trim().replace(/^@/, ''),
+        provider,
+        model: model.trim(),
+        cli_command: cliCommand.trim(),
+        role,
+        discipline,
+        effort_tier: effortTier,
+        system_prompt: systemPrompt,
+      }
+      if (agent) {
+        return api.updateAgent(projectKey, agent.id, payload)
+      }
+      return api.createAgent(projectKey, payload)
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['agents', projectKey] })
+      onClose()
+    },
+    onError: (e: Error) => setErrMsg(e.message),
+  })
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={onClose}>
+      <form
+        onClick={(e) => e.stopPropagation()}
+        onSubmit={(e) => {
+          e.preventDefault()
+          if (name.trim()) saveMut.mutate()
+        }}
+        className="w-full max-w-xl rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] shadow-2xl overflow-hidden text-xs"
+      >
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
+          <h2 className="text-sm font-bold text-[var(--text-primary)]">
+            {agent ? `Edit Agent — ${agent.name}` : 'Create Custom Agent'}
+          </h2>
+          <button type="button" onClick={onClose} className="text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-3.5 max-h-[75vh] overflow-y-auto">
+          {errMsg && (
+            <div className="p-2.5 rounded border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300">
+              {errMsg}
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="agent-name" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+                Display Name *
+              </label>
+              <input
+                id="agent-name"
+                name="name"
+                required
+                autoFocus
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="e.g., Nova (Backend)"
+                className="w-full px-3 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)]"
+              />
+            </div>
+            <div>
+              <label htmlFor="agent-handle" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+                @Handle
+              </label>
+              <input
+                id="agent-handle"
+                name="handle"
+                value={handle}
+                onChange={(e) => setHandle(e.target.value)}
+                placeholder="nova-backend"
+                className="w-full font-mono px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label htmlFor="agent-provider" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+                CLI Provider *
+              </label>
+              <select
+                id="agent-provider"
+                name="provider"
+                value={provider}
+                onChange={(e) => {
+                  const next = e.target.value
+                  setProvider(next)
+                  if (next !== 'custom') setCliCommand(next)
+                }}
+                className="w-full px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
+              >
+                <option value="claude">Claude Code</option>
+                <option value="gemini">Gemini CLI</option>
+                <option value="codex">OpenAI Codex</option>
+                <option value="pi">Pi Coding Agent</option>
+                <option value="agy">Antigravity (agy)</option>
+                <option value="custom">Custom CLI</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="agent-model" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+                Model (optional)
+              </label>
+              <input
+                id="agent-model"
+                name="model"
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+                placeholder="CLI default"
+                className="w-full font-mono px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
+              />
+            </div>
+            <div>
+              <label htmlFor="agent-cli-cmd" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+                CLI Command
+              </label>
+              <input
+                id="agent-cli-cmd"
+                name="cli_command"
+                value={cliCommand}
+                onChange={(e) => setCliCommand(e.target.value)}
+                placeholder="claude"
+                className="w-full font-mono px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label htmlFor="agent-role" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+                Role
+              </label>
+              <select
+                id="agent-role"
+                name="role"
+                value={role}
+                onChange={(e) => setRole(e.target.value as AgentRole)}
+                className="w-full px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] capitalize"
+              >
+                <option value="lead">Lead</option>
+                <option value="developer">Developer</option>
+                <option value="reviewer">Reviewer</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="agent-discipline" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+                Discipline
+              </label>
+              <select
+                id="agent-discipline"
+                name="discipline"
+                value={discipline}
+                onChange={(e) => setDiscipline(e.target.value as Discipline)}
+                className="w-full px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] capitalize"
+              >
+                {['backend', 'frontend', 'fullstack', 'devops', 'data', 'qa', 'security', 'docs', 'general'].map((d) => (
+                  <option key={d} value={d}>
+                    {d}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="agent-effort" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+                Effort Tier
+              </label>
+              <select
+                id="agent-effort"
+                name="effort_tier"
+                value={effortTier}
+                onChange={(e) => setEffortTier(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] capitalize"
+              >
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="agent-prompt" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+              System Prompt / Persona Instructions
+            </label>
+            <textarea
+              id="agent-prompt"
+              name="system_prompt"
+              rows={4}
+              value={systemPrompt}
+              onChange={(e) => setSystemPrompt(e.target.value)}
+              placeholder="Specific engineering standards, review criteria, or repo guidance..."
+              className="w-full px-3 py-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
+            />
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2 px-5 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
+          <button type="button" onClick={onClose} className="px-3 py-1.5 rounded hover:bg-[var(--bg-subtle)]">
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={!name.trim() || saveMut.isPending}
+            className="px-4 py-1.5 rounded bg-[var(--brand)] text-white font-semibold hover:bg-[var(--brand-hover)] disabled:opacity-40"
+          >
+            {saveMut.isPending ? 'Saving...' : agent ? 'Save Changes' : 'Create Agent'}
+          </button>
+        </div>
+      </form>
     </div>
   )
 }
@@ -420,6 +789,7 @@ export function SettingsView({ project, onDeleted }: { project: Project; onDelet
   const [issueBudget, setIssueBudget] = useState(project.default_issue_budget_usd)
   const [testCmd, setTestCmd] = useState(project.test_command)
   const [previewCmd, setPreviewCmd] = useState(project.preview_command)
+  const [preQAGate, setPreQAGate] = useState(project.pre_qa_gate_enabled ?? true)
   const [repoURL, setRepoURL] = useState(project.repo_url)
   const [gitUser, setGitUser] = useState(project.git_username)
   const [gitToken, setGitToken] = useState('')
@@ -577,6 +947,22 @@ export function SettingsView({ project, onDeleted }: { project: Project; onDelet
           <Field label="Ephemeral Live Preview Command ($PORT injected automatically)">
             <input value={previewCmd} onChange={(e) => setPreviewCmd(e.target.value)} placeholder="e.g., npm run dev -- --port $PORT" className="w-full font-mono px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" />
           </Field>
+          <label className="flex items-start gap-2.5 p-3 rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] cursor-pointer">
+            <input
+              id="proj-pre-qa-gate"
+              name="pre_qa_gate_enabled"
+              type="checkbox"
+              checked={preQAGate}
+              onChange={(e) => setPreQAGate(e.target.checked)}
+              className="mt-0.5 accent-[var(--brand)]"
+            />
+            <div>
+              <div className="font-bold text-[var(--text-primary)]">Deterministic Pre-QA Verification Gate</div>
+              <div className="text-[11px] text-[var(--text-muted)]">
+                Automatically run build/test checks inside the issue worktree before waking a QA Reviewer agent. Failing checks bounce directly back to the developer with the exact compiler/test output — saving QA tokens.
+              </div>
+            </div>
+          </label>
           <button
             onClick={() =>
               saveMut.mutate({
@@ -586,11 +972,12 @@ export function SettingsView({ project, onDeleted }: { project: Project; onDelet
                 default_issue_budget_usd: issueBudget,
                 test_command: testCmd,
                 preview_command: previewCmd,
+                pre_qa_gate_enabled: preQAGate,
               })
             }
             className="px-4 py-2 rounded bg-[var(--brand)] text-white font-semibold hover:bg-[var(--brand-hover)]"
           >
-            Save Workflow & Budget Policy
+            Save Workflow &amp; Budget Policy
           </button>
         </div>
       )}

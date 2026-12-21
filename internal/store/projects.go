@@ -33,8 +33,9 @@ func (s *Store) CreateUser(ctx context.Context, u User) (User, error) {
 	return u, nil
 }
 
-// CreateInitialAdminUser atomically creates the very first admin user only when
-// the users table is empty. Returns ErrConflict if any user already exists.
+// CreateInitialAdminUser atomically creates the very first password-authenticated
+// admin user only when no password-authenticated users exist yet (ignoring any
+// passwordless "local" user from prior local-mode runs).
 func (s *Store) CreateInitialAdminUser(ctx context.Context, u User) (User, error) {
 	if u.CreatedAt == "" {
 		u.CreatedAt = nowUTC()
@@ -48,8 +49,8 @@ func (s *Store) CreateInitialAdminUser(ctx context.Context, u User) (User, error
 	defer func() { _ = tx.Rollback() }()
 
 	var count int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
-		return User{}, fmt.Errorf("store: count users: %w", err)
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE password_hash != ''`).Scan(&count); err != nil {
+		return User{}, fmt.Errorf("store: count password users: %w", err)
 	}
 	if count > 0 {
 		return User{}, fmt.Errorf("%w: initial setup already completed", ErrConflict)
@@ -100,6 +101,43 @@ func (s *Store) DeleteUser(ctx context.Context, userID string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (s *Store) CountAdmins(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE role = 'admin'`).Scan(&n)
+	return n, err
+}
+
+func (s *Store) UpdateUserPasswordHash(ctx context.Context, userID, passwordHash string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE users SET password_hash = ? WHERE id = ?`, passwordHash, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) UpdateUserRole(ctx context.Context, userID, role string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE users SET role = ? WHERE id = ?`, role, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteUserSessionsExcept(ctx context.Context, userID, keepTokenHash string) error {
+	if keepTokenHash == "" {
+		_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, userID)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ? AND token_hash != ?`, userID, keepTokenHash)
+	return err
 }
 
 // --- User Invites ---
@@ -258,6 +296,12 @@ func (s *Store) CountUsers(ctx context.Context) (int, error) {
 	return n, err
 }
 
+func (s *Store) CountPasswordUsers(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE password_hash != ''`).Scan(&n)
+	return n, err
+}
+
 func (s *Store) CreateSession(ctx context.Context, sess Session) error {
 	if sess.CreatedAt == "" {
 		sess.CreatedAt = nowUTC()
@@ -299,11 +343,12 @@ func (s *Store) PruneExpiredSessions(ctx context.Context) error {
 func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 	var p Project
 	var stackJSON, hostsJSON, globsJSON, autonomy string
+	var preQAGate int
 	err := row.Scan(
 		&p.ID, &p.Key, &p.Slug, &p.Name, &p.Description, &p.RootDir, &p.DefaultBranch,
 		&stackJSON, &p.APITokenHash, &p.RepoURL, &p.GitUsername, &p.GitCredentialEncrypted,
 		&hostsJSON, &autonomy, &p.MaxConcurrentRuns, &p.MaxReworkRounds, &p.MaxHealAttempts,
-		&globsJSON, &p.TestCommand, &p.PreviewCommand, &p.BudgetLimitUSD, &p.DefaultIssueBudgetUSD,
+		&globsJSON, &p.TestCommand, &p.PreviewCommand, &preQAGate, &p.BudgetLimitUSD, &p.DefaultIssueBudgetUSD,
 		&p.NextIssueNumber, &p.NextEpicNumber, &p.CreatedAt, &p.UpdatedAt,
 	)
 	if err != nil {
@@ -313,6 +358,7 @@ func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 	p.AllowedHosts = unmarshalStringSlice(hostsJSON)
 	p.ProtectedGlobs = unmarshalStringSlice(globsJSON)
 	p.AutonomyMode = domain.AutonomyMode(autonomy)
+	p.PreQAGateEnabled = preQAGate != 0
 	p.HasGitCredential = p.GitCredentialEncrypted != ""
 	return p, nil
 }
@@ -321,7 +367,7 @@ const projectColumns = `
 	id, key, slug, name, description, root_dir, default_branch,
 	stack_json, api_token_hash, repo_url, git_username, git_credential_encrypted,
 	allowed_hosts_json, autonomy_mode, max_concurrent_runs, max_rework_rounds, max_heal_attempts,
-	protected_globs_json, test_command, preview_command, budget_limit_usd, default_issue_budget_usd,
+	protected_globs_json, test_command, preview_command, pre_qa_gate_enabled, budget_limit_usd, default_issue_budget_usd,
 	next_issue_number, next_epic_number, created_at, updated_at`
 
 func (s *Store) CreateProject(ctx context.Context, p Project) (Project, error) {
@@ -359,11 +405,11 @@ func (s *Store) CreateProject(ctx context.Context, p Project) (Project, error) {
 	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO projects (`+projectColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.ID, p.Key, p.Slug, p.Name, p.Description, p.RootDir, p.DefaultBranch,
 		marshalStringSlice(p.Stack), p.APITokenHash, p.RepoURL, p.GitUsername, p.GitCredentialEncrypted,
 		marshalStringSlice(p.AllowedHosts), string(p.AutonomyMode), p.MaxConcurrentRuns, p.MaxReworkRounds, p.MaxHealAttempts,
-		marshalStringSlice(p.ProtectedGlobs), p.TestCommand, p.PreviewCommand, p.BudgetLimitUSD, p.DefaultIssueBudgetUSD,
+		marshalStringSlice(p.ProtectedGlobs), p.TestCommand, p.PreviewCommand, boolToInt(p.PreQAGateEnabled), p.BudgetLimitUSD, p.DefaultIssueBudgetUSD,
 		p.NextIssueNumber, p.NextEpicNumber, p.CreatedAt, p.UpdatedAt,
 	)
 	if err != nil {
@@ -412,13 +458,13 @@ func (s *Store) UpdateProject(ctx context.Context, p Project) (Project, error) {
 			name = ?, description = ?, root_dir = ?, default_branch = ?, stack_json = ?,
 			repo_url = ?, git_username = ?, git_credential_encrypted = ?, allowed_hosts_json = ?,
 			autonomy_mode = ?, max_concurrent_runs = ?, max_rework_rounds = ?, max_heal_attempts = ?,
-			protected_globs_json = ?, test_command = ?, preview_command = ?,
+			protected_globs_json = ?, test_command = ?, preview_command = ?, pre_qa_gate_enabled = ?,
 			budget_limit_usd = ?, default_issue_budget_usd = ?, updated_at = ?
 		WHERE id = ?`,
 		p.Name, p.Description, p.RootDir, p.DefaultBranch, marshalStringSlice(p.Stack),
 		p.RepoURL, p.GitUsername, p.GitCredentialEncrypted, marshalStringSlice(p.AllowedHosts),
 		string(p.AutonomyMode), p.MaxConcurrentRuns, p.MaxReworkRounds, p.MaxHealAttempts,
-		marshalStringSlice(p.ProtectedGlobs), p.TestCommand, p.PreviewCommand,
+		marshalStringSlice(p.ProtectedGlobs), p.TestCommand, p.PreviewCommand, boolToInt(p.PreQAGateEnabled),
 		p.BudgetLimitUSD, p.DefaultIssueBudgetUSD, p.UpdatedAt, p.ID,
 	)
 	if err != nil {

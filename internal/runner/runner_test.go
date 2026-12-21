@@ -251,3 +251,22 @@ func TestManagerScopedVaultKeyInjectionAndToolsBinDir(t *testing.T) {
 		}
 	}
 }
+
+func TestParseStreamLinePiJSONEvents(t *testing.T) {
+	t.Parallel()
+	startEvs := ParseStreamLine("pi", `{"type":"tool_execution_start","toolName":"bash","args":{"command":"go test ./..."}}`)
+	if len(startEvs) != 1 || startEvs[0].Kind != "tool_call" || startEvs[0].ToolName != "bash" {
+		t.Fatalf("unexpected Pi tool_execution_start: %+v", startEvs)
+	}
+	endEvs := ParseStreamLine("pi", `{"type":"tool_execution_end","toolName":"bash","result":"PASS","isError":false}`)
+	if len(endEvs) != 1 || endEvs[0].Kind != "tool_result" || endEvs[0].Text != "PASS" {
+		t.Fatalf("unexpected Pi tool_execution_end: %+v", endEvs)
+	}
+	msgEvs := ParseStreamLine("pi", `{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Checking tests"},{"type":"text","text":"All tests passed."}],"usage":{"input":1200,"output":350,"cacheRead":800,"cost":{"total":0.042}}}}`)
+	if len(msgEvs) != 3 {
+		t.Fatalf("expected usage + thought + message from Pi message_end, got %+v", msgEvs)
+	}
+	if msgEvs[0].Kind != "usage" || msgEvs[0].TokensIn != 1200 || msgEvs[0].TokensOut != 350 || msgEvs[0].CacheReadTokens != 800 || msgEvs[0].CostUSD < 0.041 {
+		t.Fatalf("unexpected Pi usage event: %+v", msgEvs[0])
+	}
+}

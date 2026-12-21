@@ -14,6 +14,7 @@ import type {
   IssueComment,
   IssueDependency,
   IssueDetailBundle,
+  MissionControlSnapshot,
   PreviewAnnotation,
   PreviewInstance,
   Project,
@@ -78,10 +79,25 @@ export const api = {
       body: JSON.stringify({ username, password }),
     }),
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  changeOwnPassword: (current_password: string, new_password: string) =>
+    request<{ ok: boolean }>('/api/auth/password', {
+      method: 'POST',
+      body: JSON.stringify({ current_password, new_password }),
+    }),
 
   listTeamUsers: () => request<User[]>('/api/team/users'),
   deleteTeamUser: (userId: string) =>
     request<{ deleted: boolean }>(`/api/team/users/${userId}`, { method: 'DELETE' }),
+  adminResetUserPassword: (userId: string, new_password: string) =>
+    request<{ ok: boolean }>(`/api/team/users/${userId}/password`, {
+      method: 'POST',
+      body: JSON.stringify({ new_password }),
+    }),
+  adminUpdateUserRole: (userId: string, role: string) =>
+    request<User>(`/api/team/users/${userId}/role`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role }),
+    }),
   listTeamInvites: () => request<UserInvite[]>('/api/team/invites'),
   createTeamInvite: (payload: { email?: string; role: string; expires_hours?: number }) =>
     request<{ invite: UserInvite; token: string; invite_path: string }>('/api/team/invites', {
@@ -199,6 +215,8 @@ export const api = {
     request<Array<{ id: string; issue_id: string; agent_name: string; kind: string; status: string }>>(
       `/api/projects/${key}/runs/active`,
     ),
+  getMissionControl: (key: string) =>
+    request<MissionControlSnapshot>(`/api/projects/${key}/runs`),
   finalizeEpic: (key: string, epicId: string) =>
     request<{ ok: boolean }>(`/api/projects/${key}/epics/${epicId}/finalize`, { method: 'POST' }),
   decomposeEpic: (key: string, epicId: string) =>
@@ -214,6 +232,11 @@ export const api = {
     request<Agent>(`/api/projects/${key}/agents/${agentId}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+  bulkSwitchAgentProvider: (key: string, provider: string, model = '') =>
+    request<{ updated: number; provider: string }>(`/api/projects/${key}/agents/switch-provider`, {
+      method: 'POST',
+      body: JSON.stringify({ provider, model }),
     }),
   deleteAgent: (key: string, agentId: string) =>
     request<{ deleted: boolean }>(`/api/projects/${key}/agents/${agentId}`, { method: 'DELETE' }),
@@ -275,20 +298,26 @@ export function useProjectEvents(projectKey: string | undefined) {
     es.addEventListener('issue.updated', refreshIssues)
     es.addEventListener('dependency.added', refreshIssues)
     es.addEventListener('comment.created', refreshIssues)
-    es.addEventListener('run.queued', refreshIssues)
+    es.addEventListener('run.queued', () => {
+      refreshIssues()
+      void qc.invalidateQueries({ queryKey: ['mission-control', projectKey] })
+    })
     es.addEventListener('run.started', () => {
       refreshIssues()
       void qc.invalidateQueries({ queryKey: ['active-runs', projectKey] })
+      void qc.invalidateQueries({ queryKey: ['mission-control', projectKey] })
     })
     es.addEventListener('run.finished', () => {
       refreshIssues()
       void qc.invalidateQueries({ queryKey: ['active-runs', projectKey] })
+      void qc.invalidateQueries({ queryKey: ['mission-control', projectKey] })
     })
     es.addEventListener('epic.decompose.started', refreshIssues)
     es.addEventListener('epic.decompose.finished', refreshIssues)
     es.addEventListener('run.event', () => {
       void qc.invalidateQueries({ queryKey: ['run-events', projectKey] })
       void qc.invalidateQueries({ queryKey: ['issue-detail', projectKey] })
+      void qc.invalidateQueries({ queryKey: ['mission-control', projectKey] })
     })
     es.addEventListener('budget.alert', refreshIssues)
     es.addEventListener('merge.progress', refreshIssues)
@@ -299,6 +328,9 @@ export function useProjectEvents(projectKey: string | undefined) {
       void qc.invalidateQueries({ queryKey: ['epics', projectKey] })
     })
     es.addEventListener('agent.created', () => {
+      void qc.invalidateQueries({ queryKey: ['agents', projectKey] })
+    })
+    es.addEventListener('agent.updated', () => {
       void qc.invalidateQueries({ queryKey: ['agents', projectKey] })
     })
     es.addEventListener('project.updated', () => {

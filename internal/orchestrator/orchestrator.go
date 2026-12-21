@@ -18,11 +18,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/fabianrwx/cadence/internal/domain"
 	"github.com/fabianrwx/cadence/internal/events"
 	"github.com/fabianrwx/cadence/internal/intelligence"
 	"github.com/fabianrwx/cadence/internal/runner"
 	"github.com/fabianrwx/cadence/internal/store"
+	"github.com/fabianrwx/cadence/internal/vcs"
 )
 
 // Orchestrator reacts to domain events on the EventBus to drive autonomous
@@ -221,12 +224,49 @@ func (o *Orchestrator) dispatchQAReviewer(ctx context.Context, proj store.Projec
 		return
 	}
 
+	// Deterministic Pre-QA Verification Gate: run build/test checks inside the
+	// worktree BEFORE burning an expensive QA Reviewer LLM run.
+	preQANote := ""
+	if proj.PreQAGateEnabled {
+		checkDir := strings.TrimSpace(iss.WorktreePath)
+		if checkDir == "" {
+			checkDir = strings.TrimSpace(proj.RootDir)
+		}
+		if checkDir != "" {
+			if info, statErr := os.Stat(checkDir); statErr == nil && info.IsDir() {
+				res := vcs.DetectAndRunTests(ctx, checkDir, proj.TestCommand, 2*time.Minute)
+				if !res.Skipped && !res.Passed {
+					o.handlePreQAGateFailure(ctx, proj, iss, res)
+					return
+				}
+				if !res.Skipped && res.Passed {
+					preQANote = fmt.Sprintf("Pre-QA Verification Gate PASSED (%s). Focus your review on logic, security, edge cases, and acceptance criteria.\n\n", res.Duration.Round(time.Millisecond))
+					if _, cErr := o.store.CreateComment(ctx, store.IssueComment{
+						ID:         uuid.NewString(),
+						ProjectID:  proj.ID,
+						IssueID:    iss.ID,
+						AuthorName: "Pre-QA Verification Gate",
+						AuthorKind: "system",
+						Kind:       domain.CommentSystem,
+						Body:       fmt.Sprintf("✅ Pre-QA Verification Gate passed in %s — dispatching QA reviewer @%s.", res.Duration.Round(time.Millisecond), reviewer.Handle),
+					}); cErr != nil {
+						log.Printf("orchestrator: record pre-qa pass comment %s: %v", iss.Key, cErr)
+					}
+					o.bus.Publish(events.Event{Type: "pre_qa.passed", ProjectID: proj.ID, EntityID: iss.ID})
+				}
+			}
+		}
+	}
+
 	var b strings.Builder
 	if reviewer.SystemPrompt != "" {
 		b.WriteString(reviewer.SystemPrompt + "\n\n")
 	}
 	fmt.Fprintf(&b, "You are conducting an independent QA Review of %s — %s.\n", iss.Key, iss.Title)
 	fmt.Fprintf(&b, "Branch: %s | Worktree: %s\n\n", iss.BranchName, iss.WorktreePath)
+	if preQANote != "" {
+		b.WriteString(preQANote)
+	}
 	if iss.Description != "" {
 		b.WriteString("Issue Description:\n" + iss.Description + "\n\n")
 	}
@@ -269,6 +309,45 @@ func (o *Orchestrator) dispatchQAReviewer(ctx context.Context, proj store.Projec
 	}); err != nil && !errors.Is(err, runner.ErrIssueBusy) && !errors.Is(err, runner.ErrMaxConcurrent) {
 		log.Printf("orchestrator: auto-QA dispatch %s failed: %v", iss.Key, err)
 	}
+}
+
+func (o *Orchestrator) handlePreQAGateFailure(ctx context.Context, proj store.Project, iss store.Issue, res vcs.TestResult) {
+	iss.ReviewRounds++
+	commentKind := domain.CommentQAVerdict
+	if proj.MaxReworkRounds > 0 && iss.ReviewRounds >= proj.MaxReworkRounds {
+		iss.Status = domain.StatusEscalated
+		iss.NeedsHuman = true
+		iss.HumanReason = fmt.Sprintf("Pre-QA Verification Gate failed after %d rework rounds", iss.ReviewRounds)
+		commentKind = domain.CommentEscalation
+	} else {
+		iss.Status = domain.StatusInProgress
+		iss.NeedsHuman = false
+		iss.HumanReason = ""
+	}
+	updated, err := o.store.UpdateIssue(ctx, iss, domain.StatusInReview)
+	if err != nil {
+		log.Printf("orchestrator: pre-qa update issue %s failed: %v", iss.Key, err)
+		return
+	}
+	outTail := strings.TrimSpace(res.Output)
+	if len(outTail) > 2500 {
+		outTail = outTail[len(outTail)-2500:]
+	}
+	body := fmt.Sprintf("❌ **Pre-QA Verification Gate FAILED** (exit code %d, %s) — QA reviewer run skipped to save tokens.\n\n```\n%s\n```",
+		res.ExitCode, res.Duration.Round(time.Millisecond), outTail)
+	if _, cErr := o.store.CreateComment(ctx, store.IssueComment{
+		ID:         uuid.NewString(),
+		ProjectID:  proj.ID,
+		IssueID:    updated.ID,
+		AuthorName: "Pre-QA Verification Gate",
+		AuthorKind: "system",
+		Kind:       commentKind,
+		Body:       body,
+	}); cErr != nil {
+		log.Printf("orchestrator: pre-qa failure comment %s failed: %v", iss.Key, cErr)
+	}
+	o.bus.Publish(events.Event{Type: "pre_qa.failed", ProjectID: proj.ID, EntityID: updated.ID, Payload: updated})
+	o.bus.Publish(events.Event{Type: "issue.updated", ProjectID: proj.ID, EntityID: updated.ID, Payload: updated})
 }
 
 func (o *Orchestrator) dispatchReworkOrHeal(ctx context.Context, proj store.Project, iss store.Issue) {

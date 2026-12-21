@@ -322,6 +322,71 @@ func ParseStreamLine(provider, line string) []StreamEvent {
 			return out
 		}
 
+	case "tool_execution_start":
+		// Pi Coding Agent (--mode json) tool call start envelope.
+		rawIn, _ := json.Marshal(obj["args"])
+		return []StreamEvent{{
+			Kind:      "tool_call",
+			ToolName:  firstNonEmpty(strVal(obj, "toolName"), strVal(obj, "tool_name"), strVal(obj, "name")),
+			ToolInput: truncate(string(rawIn), 400),
+			SessionID: sessionID,
+		}}
+
+	case "tool_execution_end":
+		// Pi Coding Agent (--mode json) tool call end envelope.
+		isErr, _ := obj["isError"].(bool)
+		resTxt := strVal(obj, "result")
+		if resTxt == "" && obj["result"] != nil {
+			b, _ := json.Marshal(obj["result"])
+			resTxt = string(b)
+		}
+		kind := "tool_result"
+		if isErr {
+			kind = "error"
+		}
+		return []StreamEvent{{
+			Kind:      kind,
+			ToolName:  firstNonEmpty(strVal(obj, "toolName"), strVal(obj, "tool_name"), strVal(obj, "name")),
+			Text:      truncate(resTxt, 400),
+			SessionID: sessionID,
+		}}
+
+	case "message_end", "turn_end":
+		// Pi Coding Agent (--mode json) assistant message + token/cost summary.
+		var out []StreamEvent
+		if msg, ok := obj["message"].(map[string]any); ok {
+			if usage, ok := msg["usage"].(map[string]any); ok {
+				cost := 0.0
+				if cm, ok := usage["cost"].(map[string]any); ok {
+					cost = floatVal(cm, "total")
+				}
+				if uEv, has := parseUsageMap(usage, cost, sessionID); has {
+					out = append(out, uEv)
+				}
+			}
+			if blocks, ok := msg["content"].([]any); ok {
+				for _, b := range blocks {
+					bm, ok := b.(map[string]any)
+					if !ok {
+						continue
+					}
+					switch strVal(bm, "type") {
+					case "text":
+						if txt := strings.TrimSpace(strVal(bm, "text")); txt != "" {
+							out = append(out, StreamEvent{Kind: "message", Text: txt, SessionID: sessionID})
+						}
+					case "thinking":
+						if txt := strings.TrimSpace(strVal(bm, "thinking")); txt != "" {
+							out = append(out, StreamEvent{Kind: "thought", Text: truncate(txt, 500), SessionID: sessionID})
+						}
+					}
+				}
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+
 	case "tool_use", "tool_call":
 		rawIn, _ := json.Marshal(obj["parameters"])
 		if string(rawIn) == "null" {
@@ -400,13 +465,22 @@ func ParseStreamLine(provider, line string) []StreamEvent {
 
 func parseUsageMap(m map[string]any, cost float64, sessionID string) (StreamEvent, bool) {
 	in := int64Val(m, "input_tokens")
+	if in == 0 {
+		in = int64Val(m, "input")
+	}
 	out := int64Val(m, "output_tokens")
+	if out == 0 {
+		out = int64Val(m, "output")
+	}
 	cache := int64Val(m, "cache_read_input_tokens")
 	if cache == 0 {
 		cache = int64Val(m, "cache_read_tokens")
 	}
 	if cache == 0 {
 		cache = int64Val(m, "cached_input_tokens")
+	}
+	if cache == 0 {
+		cache = int64Val(m, "cacheRead")
 	}
 	if in == 0 && out == 0 && cache == 0 && cost == 0 {
 		return StreamEvent{}, false

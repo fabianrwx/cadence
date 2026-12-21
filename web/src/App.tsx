@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  Activity,
   BarChart3,
   Bot,
   ChevronLeft,
@@ -33,6 +34,7 @@ import { CommandPalette, CreateIssueModal, CreateProjectModal } from './componen
 import { EpicsDagView } from './components/EpicsDagView'
 import { InsightsView } from './components/InsightsView'
 import { IssueDetailModal } from './components/IssueDetailModal'
+import { MissionControlView } from './components/MissionControlView'
 import { AgentsView, DeliveryView, InboxView, SettingsView } from './components/SecondaryViews'
 import { AgentRuntimesPanel } from './components/AgentRuntimesPanel'
 import { TeamModal } from './components/TeamModal'
@@ -45,7 +47,7 @@ function extractInviteTokenFromURL(): string {
   return qp ? qp.trim() : ''
 }
 
-type NavView = 'board' | 'backlog' | 'issues' | 'epics' | 'inbox' | 'delivery' | 'agents' | 'insights' | 'settings'
+type NavView = 'board' | 'backlog' | 'issues' | 'epics' | 'inbox' | 'mission' | 'delivery' | 'agents' | 'insights' | 'settings'
 
 export function App() {
   const qc = useQueryClient()
@@ -58,6 +60,7 @@ export function App() {
   const [showCreateProject, setShowCreateProject] = useState(false)
   const [showTeamModal, setShowTeamModal] = useState(false)
   const [showRuntimesModal, setShowRuntimesModal] = useState(false)
+  const [showPasswordModal, setShowPasswordModal] = useState(false)
   const [showOnboardingRuntimes, setShowOnboardingRuntimes] = useState(false)
   const [showPalette, setShowPalette] = useState(false)
   const [urlInviteToken, setUrlInviteToken] = useState(() => extractInviteTokenFromURL())
@@ -206,6 +209,9 @@ export function App() {
           {/* Project Switcher */}
           <div className="flex items-center gap-1.5">
             <select
+              id="project-switcher"
+              name="project"
+              aria-label="Active project"
               value={activeKey ?? ''}
               onChange={(e) => setSelectedProjectKey(e.target.value)}
               className="text-xs font-semibold px-2.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:border-[var(--border-strong)]"
@@ -217,13 +223,15 @@ export function App() {
                 </option>
               ))}
             </select>
-            <button
-              onClick={() => setShowCreateProject(true)}
-              title="New Project"
-              className="p-1.5 rounded border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
-            >
-              <Plus className="w-3.5 h-3.5" />
-            </button>
+            {(meQuery.data?.auth_mode !== 'team' || meQuery.data?.user?.role === 'admin') && (
+              <button
+                onClick={() => setShowCreateProject(true)}
+                title="New Project"
+                className="p-1.5 rounded border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
           {activeKey && (
@@ -245,10 +253,15 @@ export function App() {
             </button>
           )}
           {(activeRunsQuery.data?.length ?? 0) > 0 && (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 text-[11px] font-bold">
+            <button
+              type="button"
+              onClick={() => setView('mission')}
+              title="Open Live Mission Control"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 text-[11px] font-bold hover:ring-2 hover:ring-blue-400"
+            >
               <span className="w-2 h-2 rounded-full bg-blue-600 animate-pulse" />
               {activeRunsQuery.data!.length} Running
-            </span>
+            </button>
           )}
         </div>
 
@@ -311,12 +324,24 @@ export function App() {
                   <span className="hidden sm:inline">Team</span>
                 </button>
               )}
-              <span
-                title={`${meQuery.data.user.display_name} (${meQuery.data.user.role} · ${meQuery.data.auth_mode} mode)`}
-                className="w-7 h-7 rounded-full bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900 inline-flex items-center justify-center text-[11px] font-bold"
-              >
-                {meQuery.data.user.avatar_initials}
-              </span>
+              {meQuery.data.auth_mode === 'team' ? (
+                <button
+                  type="button"
+                  onClick={() => setShowPasswordModal(true)}
+                  title={`${meQuery.data.user.display_name} (${meQuery.data.user.role}) — Click to change password`}
+                  aria-label="Account and password settings"
+                  className="w-7 h-7 rounded-full bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900 inline-flex items-center justify-center text-[11px] font-bold hover:ring-2 hover:ring-[var(--brand)]"
+                >
+                  {meQuery.data.user.avatar_initials}
+                </button>
+              ) : (
+                <span
+                  title={`${meQuery.data.user.display_name} (${meQuery.data.user.role} · ${meQuery.data.auth_mode} mode)`}
+                  className="w-7 h-7 rounded-full bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900 inline-flex items-center justify-center text-[11px] font-bold"
+                >
+                  {meQuery.data.user.avatar_initials}
+                </span>
+              )}
               {meQuery.data.auth_mode === 'team' && (
                 <button
                   onClick={() => logoutMut.mutate()}
@@ -392,6 +417,14 @@ export function App() {
               </NavGroup>
 
               <NavGroup label="Delivery" open={sidebarOpen}>
+                <NavItem
+                  icon={Activity}
+                  label="Mission Control"
+                  badge={activeRunsQuery.data?.length ?? 0}
+                  active={view === 'mission'}
+                  open={sidebarOpen}
+                  onClick={() => setView('mission')}
+                />
                 <NavItem
                   icon={GitMerge}
                   label="Merge Queue"
@@ -505,6 +538,11 @@ export function App() {
               onSelectIssue={(k) => setSelectedIssueKey(k)}
               onUpdateIssue={(k, patch) => updateIssueMut.mutate({ key: k, patch })}
             />
+          ) : view === 'mission' ? (
+            <MissionControlView
+              projectKey={activeProject.key}
+              onSelectIssue={(k) => setSelectedIssueKey(k)}
+            />
           ) : view === 'delivery' ? (
             <DeliveryView
               projectKey={activeProject.key}
@@ -512,7 +550,11 @@ export function App() {
               onSelectIssue={(k) => setSelectedIssueKey(k)}
             />
           ) : view === 'agents' ? (
-            <AgentsView projectKey={activeProject.key} agents={agents} />
+            <AgentsView
+              projectKey={activeProject.key}
+              agents={agents}
+              canManage={meQuery.data?.auth_mode !== 'team' || meQuery.data?.user?.role === 'admin'}
+            />
           ) : view === 'insights' ? (
             <InsightsView projectKey={activeProject.key} />
           ) : (
@@ -566,6 +608,13 @@ export function App() {
 
       {showRuntimesModal && meQuery.data?.user?.role === 'admin' && (
         <AgentRuntimesPanel mode="modal" onClose={() => setShowRuntimesModal(false)} />
+      )}
+
+      {showPasswordModal && meQuery.data?.auth_mode === 'team' && (
+        <ChangePasswordModal
+          username={meQuery.data.user.username}
+          onClose={() => setShowPasswordModal(false)}
+        />
       )}
 
       {showPalette && activeKey && (
@@ -918,6 +967,126 @@ function TeamAuthScreen({
             )}
           </div>
         )}
+      </form>
+    </div>
+  )
+}
+
+function ChangePasswordModal({ username, onClose }: { username: string; onClose: () => void }) {
+  const [currentPassword, setCurrentPassword] = useState('')
+  const [newPassword, setNewPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [okMsg, setOkMsg] = useState('')
+  const [errMsg, setErrMsg] = useState('')
+
+  const mut = useMutation({
+    mutationFn: () => api.changeOwnPassword(currentPassword, newPassword),
+    onSuccess: () => {
+      setErrMsg('')
+      setCurrentPassword('')
+      setNewPassword('')
+      setConfirmPassword('')
+      setOkMsg('Password updated cleanly. All other sessions have been signed out.')
+    },
+    onError: (e: Error) => {
+      setOkMsg('')
+      setErrMsg(e.message)
+    },
+  })
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={onClose}>
+      <form
+        onClick={(e) => e.stopPropagation()}
+        onSubmit={(e) => {
+          e.preventDefault()
+          setErrMsg('')
+          if (newPassword !== confirmPassword) {
+            setErrMsg('New passwords do not match.')
+            return
+          }
+          mut.mutate()
+        }}
+        className="w-full max-w-sm rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] shadow-2xl overflow-hidden text-xs"
+      >
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
+          <h2 className="text-sm font-bold text-[var(--text-primary)]">Change Password (@{username})</h2>
+          <button type="button" onClick={onClose} className="text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+            ✕
+          </button>
+        </div>
+        <div className="p-5 space-y-3">
+          {okMsg && (
+            <div className="p-2.5 rounded border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 font-semibold">
+              {okMsg}
+            </div>
+          )}
+          {errMsg && (
+            <div className="p-2.5 rounded border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300">
+              {errMsg}
+            </div>
+          )}
+          <div>
+            <label htmlFor="pw-current" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+              Current Password *
+            </label>
+            <input
+              id="pw-current"
+              name="current_password"
+              type="password"
+              required
+              autoFocus
+              autoComplete="current-password"
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              className="w-full px-3 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)]"
+            />
+          </div>
+          <div>
+            <label htmlFor="pw-new" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+              New Password * (min 8 chars)
+            </label>
+            <input
+              id="pw-new"
+              name="new_password"
+              type="password"
+              required
+              minLength={8}
+              autoComplete="new-password"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              className="w-full px-3 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)]"
+            />
+          </div>
+          <div>
+            <label htmlFor="pw-confirm" className="block text-[11px] font-bold text-[var(--text-muted)] mb-1">
+              Confirm New Password *
+            </label>
+            <input
+              id="pw-confirm"
+              name="confirm_password"
+              type="password"
+              required
+              minLength={8}
+              autoComplete="new-password"
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              className="w-full px-3 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)]"
+            />
+          </div>
+        </div>
+        <div className="flex justify-end gap-2 px-5 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
+          <button type="button" onClick={onClose} className="px-3 py-1.5 rounded hover:bg-[var(--bg-subtle)]">
+            Close
+          </button>
+          <button
+            type="submit"
+            disabled={mut.isPending || newPassword.length < 8}
+            className="px-4 py-1.5 rounded bg-[var(--brand)] text-white font-semibold hover:bg-[var(--brand-hover)] disabled:opacity-40"
+          >
+            {mut.isPending ? 'Updating...' : 'Update Password'}
+          </button>
+        </div>
       </form>
     </div>
   )

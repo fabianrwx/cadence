@@ -335,6 +335,52 @@ func (s *Store) ListRunningAgentRuns(ctx context.Context, projectID string) ([]A
 	return out, rows.Err()
 }
 
+// ListProjectMissionRuns returns enriched agent runs for a project ordered with
+// live (running/queued) runs first, followed by recent finished runs.
+func (s *Store) ListProjectMissionRuns(ctx context.Context, projectID string, limit int) ([]MissionRun, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 40
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT r.id, r.project_id, r.issue_id, COALESCE(r.agent_id, ''), COALESCE(a.name, ''),
+		       r.kind, r.status, r.provider, r.model, r.cli_session_id, r.worktree_path,
+		       r.prompt_summary, r.exit_code, r.error_summary,
+		       r.tokens_in, r.tokens_out, r.cache_read_tokens, r.cost_usd,
+		       r.started_at, r.heartbeat_at, r.finished_at,
+		       CASE WHEN i.id IS NOT NULL THEN p.key || '-' || i.number ELSE '' END,
+		       COALESCE(i.title, ''), COALESCE(i.status, ''),
+		       COALESCE(a.handle, ''), COALESCE(a.avatar_color, '#0052CC'), COALESCE(a.role, '')
+		FROM agent_runs r
+		JOIN projects p ON p.id = r.project_id
+		LEFT JOIN issues i ON i.id = r.issue_id
+		LEFT JOIN agents a ON a.id = r.agent_id
+		WHERE r.project_id = ?
+		ORDER BY CASE r.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC,
+		         r.started_at DESC
+		LIMIT ?`, projectID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]MissionRun, 0)
+	for rows.Next() {
+		var mr MissionRun
+		if err := rows.Scan(
+			&mr.ID, &mr.ProjectID, &mr.IssueID, &mr.AgentID, &mr.AgentName,
+			&mr.Kind, &mr.Status, &mr.Provider, &mr.Model, &mr.CLISessionID, &mr.WorktreePath,
+			&mr.PromptSummary, &mr.ExitCode, &mr.ErrorSummary,
+			&mr.TokensIn, &mr.TokensOut, &mr.CacheReadTokens, &mr.CostUSD,
+			&mr.StartedAt, &mr.HeartbeatAt, &mr.FinishedAt,
+			&mr.IssueKey, &mr.IssueTitle, &mr.IssueStatus,
+			&mr.AgentHandle, &mr.AgentAvatarColor, &mr.AgentRole,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, mr)
+	}
+	return out, rows.Err()
+}
+
 // Memory represents a durable project or cross-project engineering lesson.
 type Memory struct {
 	ID            string `json:"id"`

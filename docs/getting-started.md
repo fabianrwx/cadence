@@ -130,7 +130,8 @@ Never share admin credentials or put teammate passwords in environment variables
 3. Copy the generated one-time URL (`https://<your-host>/invite/<token>`) and send it to your teammate.
    - Only the SHA-256 hash of the token is stored in SQLite; the raw link is displayed once.
 4. When your teammate opens the link, Cadence verifies the invite, pre-fills their email, and lets them choose their own username and password. Once accepted, the invite is atomically marked **`USED`** and cannot be replayed.
-5. Admins can revoke unused invites or remove team members from the same **Team** modal (removing a user immediately invalidates all of their active sessions).
+5. Admins can revoke unused invites, promote/demote roles (`Admin` ↔ `Member`), reset a locked-out teammate's password (revoking all of their active sessions), or remove team members from the **Team** modal. Any signed-in user can also click their avatar in the top header to change their own password.
+6. In `team` mode, only `admin` users can create/delete projects, modify server-executed commands (`test_command`, `preview_command`, `cli_command`), manage Git credentials, or install/configure agent runtimes; `member` users can freely manage Epics, Issues, Reviews, Previews, and `@agent` runs.
 
 ---
 

@@ -111,12 +111,22 @@ func defaultCookieSecure() bool {
 	}
 }
 
+func defaultTrustProxy() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("CADENCE_TRUST_PROXY"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", defaultAddr(), "HTTP listen address (or CADENCE_ADDR / PORT env var)")
 	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory for SQLite DB and credential.key")
 	authMode := fs.String("auth", defaultAuthMode(), "Auth mode: local (single-user localhost) or team (multi-user sessions)")
 	cookieSecure := fs.Bool("cookie-secure", defaultCookieSecure(), "Set Secure flag on session cookies (enable behind HTTPS)")
+	trustProxy := fs.Bool("trust-proxy", defaultTrustProxy(), "Trust X-Forwarded-For / CF-Connecting-IP headers for per-IP rate limiting (enable behind reverse proxy)")
 	seedDemo := fs.Bool("seed", false, "Seed a sample Enterprise project with epics, issues, and agents if empty")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -160,7 +170,7 @@ func runServe(args []string) error {
 		}
 	}
 	if *seedDemo {
-		if err := seedSampleProject(ctx, svc); err != nil {
+		if err := seedSampleProject(ctx, svc, *authMode == "local"); err != nil {
 			log.Printf("seed warning: %v", err)
 		}
 	}
@@ -191,6 +201,7 @@ func runServe(args []string) error {
 	runMgr.SetBroker(credBroker)
 	runMgr.SetToolsDir(toolsDir)
 	runMgr.SetEncryptionKey(encKey)
+	defer runMgr.CancelAll()
 
 	baseURL := "http://" + *addr
 	if strings.HasPrefix(*addr, ":") {
@@ -208,6 +219,7 @@ func runServe(args []string) error {
 	srv, err := api.NewServer(ctx, svc, spaFS, api.Config{
 		AuthMode:     api.AuthMode(*authMode),
 		CookieSecure: *cookieSecure,
+		TrustProxy:   *trustProxy,
 		Runs:         runMgr,
 		Reconciler:   rec,
 		Orchestrator: orch,
@@ -308,14 +320,18 @@ func runMCPProxy(args []string) error {
 	return mcp.RunStdioProxy(context.Background(), *endpoint, *token, os.Stdin, os.Stdout)
 }
 
-func seedSampleProject(ctx context.Context, svc *service.Service) error {
+func seedSampleProject(ctx context.Context, svc *service.Service, ensureLocalUser bool) error {
 	existing, err := svc.Store().ListProjects(ctx)
 	if err != nil || len(existing) > 0 {
 		return err
 	}
-	u, err := svc.EnsureLocalUser(ctx)
-	if err != nil {
-		return err
+	var seedUserID string
+	if ensureLocalUser {
+		u, err := svc.EnsureLocalUser(ctx)
+		if err != nil {
+			return err
+		}
+		seedUserID = u.ID
 	}
 	proj, err := svc.CreateProject(ctx, service.CreateProjectInput{
 		Key:               "CORE",
@@ -335,18 +351,18 @@ func seedSampleProject(ctx context.Context, svc *service.Service) error {
 		agentByHandle[a.Handle] = a.ID
 	}
 
-	ep1, _ := svc.CreateEpic(ctx, proj.Key, u.ID, service.CreateEpicInput{
+	ep1, _ := svc.CreateEpic(ctx, proj.Key, seedUserID, service.CreateEpicInput{
 		Title:       "Enterprise Auth & SSO",
 		Description: "Argon2id authentication, session hardening, and SAML/OIDC SSO.",
 		Color:       "#6554C0",
 	})
-	ep2, _ := svc.CreateEpic(ctx, proj.Key, u.ID, service.CreateEpicInput{
+	ep2, _ := svc.CreateEpic(ctx, proj.Key, seedUserID, service.CreateEpicInput{
 		Title:       "Billing & Usage Metering",
 		Description: "Real-time token and USD budget metering with automated circuit breakers.",
 		Color:       "#00875A",
 	})
 
-	i1, _ := svc.CreateIssue(ctx, proj.Key, u.ID, service.CreateIssueInput{
+	i1, _ := svc.CreateIssue(ctx, proj.Key, seedUserID, service.CreateIssueInput{
 		EpicID:          ep1.ID,
 		IssueType:       domain.IssueTypeStory,
 		Title:           "Implement Argon2id password hashing and opaque sessions",
@@ -363,7 +379,7 @@ func seedSampleProject(ctx context.Context, svc *service.Service) error {
 			{Text: "Unit and race tests pass", Done: true},
 		},
 	})
-	i2, _ := svc.CreateIssue(ctx, proj.Key, u.ID, service.CreateIssueInput{
+	i2, _ := svc.CreateIssue(ctx, proj.Key, seedUserID, service.CreateIssueInput{
 		EpicID:          ep1.ID,
 		IssueType:       domain.IssueTypeStory,
 		Title:           "Build SSO provider configuration UI in Project Settings",
@@ -379,7 +395,7 @@ func seedSampleProject(ctx context.Context, svc *service.Service) error {
 			{Text: "Client secret is masked after save", Done: false},
 		},
 	})
-	i3, _ := svc.CreateIssue(ctx, proj.Key, u.ID, service.CreateIssueInput{
+	i3, _ := svc.CreateIssue(ctx, proj.Key, seedUserID, service.CreateIssueInput{
 		EpicID:          ep1.ID,
 		IssueType:       domain.IssueTypeTask,
 		Title:           "Add per-IP login rate limiter and audit trail",
@@ -395,7 +411,7 @@ func seedSampleProject(ctx context.Context, svc *service.Service) error {
 			{Text: "Adversarial regression test proves lockout", Done: false},
 		},
 	})
-	i4, _ := svc.CreateIssue(ctx, proj.Key, u.ID, service.CreateIssueInput{
+	i4, _ := svc.CreateIssue(ctx, proj.Key, seedUserID, service.CreateIssueInput{
 		EpicID:          ep2.ID,
 		IssueType:       domain.IssueTypeStory,
 		Title:           "Stream real token & USD cost from headless CLI runners",
@@ -407,7 +423,7 @@ func seedSampleProject(ctx context.Context, svc *service.Service) error {
 		Ready:           true,
 		AssignedAgentID: agentByHandle["marcus-backend"],
 	})
-	i5, _ := svc.CreateIssue(ctx, proj.Key, u.ID, service.CreateIssueInput{
+	i5, _ := svc.CreateIssue(ctx, proj.Key, seedUserID, service.CreateIssueInput{
 		EpicID:      ep2.ID,
 		IssueType:   domain.IssueTypeBug,
 		Title:       "Fix detached HEAD merge safeguard in integration worktree",
@@ -427,11 +443,11 @@ func seedSampleProject(ctx context.Context, svc *service.Service) error {
 	// Mark i2 as needing human merge approval so the Inbox immediately shows real workflow value.
 	needsHuman := true
 	reason := "QA verified — awaiting human review of SSO domain allowlist"
-	_, _ = svc.UpdateIssue(ctx, proj.Key, i2.Key, u.ID, service.UpdateIssueInput{
+	_, _ = svc.UpdateIssue(ctx, proj.Key, i2.Key, seedUserID, service.UpdateIssueInput{
 		NeedsHuman:  &needsHuman,
 		HumanReason: &reason,
 	})
-	_, _ = svc.AddComment(ctx, proj.Key, i3.Key, u.ID, service.AddCommentInput{
+	_, _ = svc.AddComment(ctx, proj.Key, i3.Key, seedUserID, service.AddCommentInput{
 		Body: "@marcus-backend make sure X-Forwarded-For is ignored unless explicitly trusted, and include an adversarial test.",
 	})
 

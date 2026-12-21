@@ -33,9 +33,13 @@ USER cadence
 ENV CADENCE_DATA_DIR=/data
 ENV CADENCE_AUTH_MODE=team
 ENV CADENCE_COOKIE_SECURE=true
+ENV CADENCE_TRUST_PROXY=true
 ENV PORT=8080
 EXPOSE 8080
 VOLUME ["/data"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -sf http://127.0.0.1:${PORT:-8080}/api/healthz || exit 1
 
 ENTRYPOINT ["/usr/local/bin/cadence"]
 CMD ["serve"]

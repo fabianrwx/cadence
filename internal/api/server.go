@@ -86,7 +86,7 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 		broker:     cfg.Broker,
 		cfg:        cfg,
 		spaFS:      spaFS,
-		loginLimit: newLoginLimiter(10, time.Minute),
+		loginLimit: newLoginLimiter(10, time.Minute, cfg.TrustProxy),
 	}
 
 	if cfg.AuthMode == AuthLocal {
@@ -116,8 +116,11 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	// Protected API routes (deny-by-default in team mode via wrapAPI)
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("GET /api/presets/agents", s.handleListAgentPresets)
+	apiMux.HandleFunc("POST /api/auth/password", s.handleChangeOwnPassword)
 	apiMux.HandleFunc("GET /api/team/users", s.handleListTeamUsers)
 	apiMux.HandleFunc("DELETE /api/team/users/{userId}", s.handleDeleteTeamUser)
+	apiMux.HandleFunc("POST /api/team/users/{userId}/password", s.handleAdminResetUserPassword)
+	apiMux.HandleFunc("PATCH /api/team/users/{userId}/role", s.handleAdminUpdateUserRole)
 	apiMux.HandleFunc("GET /api/team/invites", s.handleListTeamInvites)
 	apiMux.HandleFunc("POST /api/team/invites", s.handleCreateTeamInvite)
 	apiMux.HandleFunc("DELETE /api/team/invites/{inviteId}", s.handleRevokeTeamInvite)
@@ -165,6 +168,7 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	apiMux.HandleFunc("POST /api/projects/{key}/issues/{issueKey}/annotations", s.handleCreateAnnotation)
 	apiMux.HandleFunc("PATCH /api/projects/{key}/issues/{issueKey}/annotations/{annId}", s.handleResolveAnnotation)
 	apiMux.HandleFunc("DELETE /api/projects/{key}/issues/{issueKey}/annotations/{annId}", s.handleDeleteAnnotation)
+	apiMux.HandleFunc("GET /api/projects/{key}/runs", s.handleGetMissionControl)
 	apiMux.HandleFunc("GET /api/projects/{key}/runs/active", s.handleListActiveRuns)
 	apiMux.HandleFunc("GET /api/projects/{key}/runs/{runId}/events", s.handleListRunEvents)
 	apiMux.HandleFunc("POST /api/projects/{key}/runs/{runId}/cancel", s.handleCancelRun)
@@ -181,6 +185,7 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 
 	apiMux.HandleFunc("GET /api/projects/{key}/agents", s.handleListAgents)
 	apiMux.HandleFunc("POST /api/projects/{key}/agents", s.handleCreateAgent)
+	apiMux.HandleFunc("POST /api/projects/{key}/agents/switch-provider", s.handleBulkSwitchAgentProvider)
 	apiMux.HandleFunc("PATCH /api/projects/{key}/agents/{agentId}", s.handleUpdateAgent)
 	apiMux.HandleFunc("DELETE /api/projects/{key}/agents/{agentId}", s.handleDeleteAgent)
 
@@ -386,6 +391,76 @@ func (s *Server) handleListTeamUsers(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, users)
 }
 
+func (s *Server) requireAdminInTeamMode(w http.ResponseWriter, r *http.Request, reason string) bool {
+	if s.cfg.AuthMode != AuthTeam {
+		return true
+	}
+	u, ok := currentUser(r.Context())
+	if !ok || u.Role != "admin" {
+		writeError(w, http.StatusForbidden, reason)
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request) {
+	actor, ok := currentUser(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	var currentToken string
+	if c, err := r.Cookie(sessionCookieName); err == nil {
+		currentToken = c.Value
+	}
+	if err := s.svc.ChangeOwnPassword(r.Context(), actor, req.CurrentPassword, req.NewPassword, currentToken); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAdminResetUserPassword(w http.ResponseWriter, r *http.Request) {
+	actor, _ := currentUser(r.Context())
+	var req struct {
+		NewPassword string `json:"new_password"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.svc.AdminResetUserPassword(r.Context(), actor, r.PathValue("userId"), req.NewPassword); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAdminUpdateUserRole(w http.ResponseWriter, r *http.Request) {
+	actor, _ := currentUser(r.Context())
+	var req struct {
+		Role string `json:"role"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	updated, err := s.svc.AdminUpdateUserRole(r.Context(), actor, r.PathValue("userId"), req.Role)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
 func (s *Server) handleDeleteTeamUser(w http.ResponseWriter, r *http.Request) {
 	actor, _ := r.Context().Value(userCtxKey).(store.User)
 	if err := s.svc.DeleteUser(r.Context(), actor, r.PathValue("userId")); err != nil {
@@ -564,6 +639,9 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdminInTeamMode(w, r, "admin role required to create projects in team mode") {
+		return
+	}
 	var in service.CreateProjectInput
 	if err := decodeJSON(r, &in); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
@@ -592,6 +670,11 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	sensitiveChange := in.RootDir != nil || in.TestCommand != nil || in.PreviewCommand != nil ||
+		in.RepoURL != nil || in.GitUsername != nil || in.GitToken != nil || in.AllowedHosts != nil
+	if sensitiveChange && !s.requireAdminInTeamMode(w, r, "admin role required to modify repository, credential, or command settings") {
+		return
+	}
 	proj, err := s.svc.UpdateProject(r.Context(), r.PathValue("key"), in)
 	if err != nil {
 		writeServiceError(w, err)
@@ -614,6 +697,9 @@ func (s *Server) handleSyncProjectRepo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdminInTeamMode(w, r, "admin role required to delete projects") {
+		return
+	}
 	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
 	if err != nil {
 		writeServiceError(w, err)
@@ -1173,6 +1259,15 @@ func (s *Server) handleKickMergeQueue(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]bool{"kicked": true})
 }
 
+func (s *Server) handleGetMissionControl(w http.ResponseWriter, r *http.Request) {
+	snap, err := s.svc.GetMissionControl(r.Context(), r.PathValue("key"), 40)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
 func (s *Server) handleListActiveRuns(w http.ResponseWriter, r *http.Request) {
 	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
 	if err != nil {
@@ -1460,6 +1555,9 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdminInTeamMode(w, r, "admin role required to create agents") {
+		return
+	}
 	var in service.CreateAgentInput
 	if err := decodeJSON(r, &in); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
@@ -1474,58 +1572,15 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
-	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
-	if err != nil {
-		writeServiceError(w, err)
+	if !s.requireAdminInTeamMode(w, r, "admin role required to modify agents") {
 		return
 	}
-	agents, err := s.svc.Store().ListAgents(r.Context(), proj.ID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	var target *store.Agent
-	for i := range agents {
-		if agents[i].ID == r.PathValue("agentId") {
-			target = &agents[i]
-			break
-		}
-	}
-	if target == nil {
-		writeError(w, http.StatusNotFound, "agent not found")
-		return
-	}
-	var req struct {
-		Name         *string `json:"name"`
-		Model        *string `json:"model"`
-		CLICommand   *string `json:"cli_command"`
-		SystemPrompt *string `json:"system_prompt"`
-		Status       *string `json:"status"`
-		Enabled      *bool   `json:"enabled"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
+	var in service.UpdateAgentInput
+	if err := decodeJSON(r, &in); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
-		target.Name = strings.TrimSpace(*req.Name)
-	}
-	if req.Model != nil {
-		target.Model = strings.TrimSpace(*req.Model)
-	}
-	if req.CLICommand != nil {
-		target.CLICommand = strings.TrimSpace(*req.CLICommand)
-	}
-	if req.SystemPrompt != nil {
-		target.SystemPrompt = *req.SystemPrompt
-	}
-	if req.Status != nil {
-		target.Status = *req.Status
-	}
-	if req.Enabled != nil {
-		target.Enabled = *req.Enabled
-	}
-	updated, err := s.svc.Store().UpdateAgent(r.Context(), *target)
+	updated, err := s.svc.UpdateAgent(r.Context(), r.PathValue("key"), r.PathValue("agentId"), in)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -1533,7 +1588,30 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, updated)
 }
 
+func (s *Server) handleBulkSwitchAgentProvider(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdminInTeamMode(w, r, "admin role required to switch agent providers") {
+		return
+	}
+	var req struct {
+		Provider string `json:"provider"`
+		Model    string `json:"model"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	count, err := s.svc.BulkSwitchAgentProvider(r.Context(), r.PathValue("key"), req.Provider, req.Model)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"updated": count, "provider": req.Provider})
+}
+
 func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdminInTeamMode(w, r, "admin role required to remove agents") {
+		return
+	}
 	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
 	if err != nil {
 		writeServiceError(w, err)

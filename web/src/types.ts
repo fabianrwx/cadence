@@ -99,6 +99,7 @@ export interface Project {
   protected_globs: string[]
   test_command: string
   preview_command: string
+  pre_qa_gate_enabled: boolean
   budget_limit_usd: number
   default_issue_budget_usd: number
   created_at: string
@@ -265,6 +266,36 @@ export interface AgentRun {
   started_at: string
   heartbeat_at: string
   finished_at?: string
+}
+
+export interface RunEvent {
+  id: number
+  run_id: string
+  seq: number
+  kind: string
+  payload: Record<string, unknown>
+  created_at: string
+}
+
+export interface MissionRun extends AgentRun {
+  issue_key: string
+  issue_title: string
+  issue_status: string
+  agent_handle: string
+  agent_avatar_color: string
+  agent_role: string
+  events?: RunEvent[]
+}
+
+export interface MissionControlSnapshot {
+  active_runs: MissionRun[]
+  queued_runs: MissionRun[]
+  recent_runs: MissionRun[]
+  total_spend_usd: number
+  budget_limit_usd: number
+  total_tokens_in: number
+  total_tokens_out: number
+  max_concurrent_runs: number
 }
 
 export interface IssueDetailBundle {

@@ -139,9 +139,10 @@ func (s *Service) issueSession(ctx context.Context, userID string, ttl time.Dura
 }
 
 // EnsureSetupToken generates an in-memory one-time admin setup token when no
-// users exist yet. Returns ("", false, nil) once any user is present.
+// password-authenticated users exist yet. Returns ("", false, nil) once any
+// password-authenticated user is present.
 func (s *Service) EnsureSetupToken(ctx context.Context) (rawToken string, needed bool, err error) {
-	count, err := s.store.CountUsers(ctx)
+	count, err := s.store.CountPasswordUsers(ctx)
 	if err != nil {
 		return "", false, err
 	}
@@ -159,10 +160,10 @@ func (s *Service) EnsureSetupToken(ctx context.Context) (rawToken string, needed
 	return raw, true, nil
 }
 
-// SetupRequired reports whether the instance has zero users and an active
-// one-time startup setup token awaiting initial admin creation.
+// SetupRequired reports whether the instance has zero password-authenticated
+// users and an active one-time startup setup token awaiting initial admin creation.
 func (s *Service) SetupRequired(ctx context.Context) (bool, error) {
-	count, err := s.store.CountUsers(ctx)
+	count, err := s.store.CountPasswordUsers(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -377,7 +378,140 @@ func (s *Service) DeleteUser(ctx context.Context, actor store.User, targetUserID
 	if actor.ID == targetUserID {
 		return fmt.Errorf("%w: you cannot delete your own account", ErrValidation)
 	}
+	target, err := s.store.GetUserByID(ctx, targetUserID)
+	if err != nil {
+		return err
+	}
+	if target.Role == "admin" {
+		admins, err := s.store.CountAdmins(ctx)
+		if err != nil {
+			return err
+		}
+		if admins <= 1 {
+			return fmt.Errorf("%w: cannot remove the last admin user", ErrValidation)
+		}
+	}
 	return s.store.DeleteUser(ctx, targetUserID)
+}
+
+// ChangeOwnPassword verifies the user's current password, updates it to a new
+// Argon2id hash, and revokes all other active sessions.
+func (s *Service) ChangeOwnPassword(ctx context.Context, actor store.User, currentPassword, newPassword, currentRawSession string) error {
+	if len(newPassword) < 8 {
+		return fmt.Errorf("%w: new password must be at least 8 characters", ErrValidation)
+	}
+	u, err := s.store.GetUserByID(ctx, actor.ID)
+	if err != nil {
+		return err
+	}
+	if u.PasswordHash == "" {
+		return fmt.Errorf("%w: local user does not use password authentication", ErrValidation)
+	}
+	ok, err := auth.VerifyPassword(u.PasswordHash, currentPassword)
+	if err != nil || !ok {
+		return fmt.Errorf("%w: current password is incorrect", ErrUnauthorized)
+	}
+	hash, err := auth.HashPassword(newPassword)
+	if err != nil {
+		return err
+	}
+	if err := s.store.UpdateUserPasswordHash(ctx, u.ID, hash); err != nil {
+		return err
+	}
+	keepHash := ""
+	if strings.TrimSpace(currentRawSession) != "" {
+		keepHash = auth.HashToken(strings.TrimSpace(currentRawSession))
+	}
+	if err := s.store.DeleteUserSessionsExcept(ctx, u.ID, keepHash); err != nil {
+		return err
+	}
+	if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+		ID:        uuid.NewString(),
+		ActorType: "user",
+		ActorID:   u.Username,
+		Action:    "auth_password_change",
+		Result:    "allowed",
+		Reason:    "user updated own password and revoked other sessions",
+	}); auditErr != nil {
+		return fmt.Errorf("record password change audit: %w", auditErr)
+	}
+	return nil
+}
+
+// AdminResetUserPassword sets a new password for targetUserID and revokes all
+// of their active sessions (admin-only).
+func (s *Service) AdminResetUserPassword(ctx context.Context, actor store.User, targetUserID, newPassword string) error {
+	if actor.Role != "admin" {
+		return fmt.Errorf("%w: admin role required", ErrForbidden)
+	}
+	if len(newPassword) < 8 {
+		return fmt.Errorf("%w: new password must be at least 8 characters", ErrValidation)
+	}
+	target, err := s.store.GetUserByID(ctx, targetUserID)
+	if err != nil {
+		return err
+	}
+	hash, err := auth.HashPassword(newPassword)
+	if err != nil {
+		return err
+	}
+	if err := s.store.UpdateUserPasswordHash(ctx, target.ID, hash); err != nil {
+		return err
+	}
+	if err := s.store.DeleteUserSessionsExcept(ctx, target.ID, ""); err != nil {
+		return err
+	}
+	if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+		ID:        uuid.NewString(),
+		ActorType: "user",
+		ActorID:   actor.Username,
+		Action:    "auth_password_reset",
+		Result:    "allowed",
+		Reason:    "admin reset password and revoked sessions for @" + target.Username,
+	}); auditErr != nil {
+		return fmt.Errorf("record password reset audit: %w", auditErr)
+	}
+	return nil
+}
+
+// AdminUpdateUserRole updates a team member's role between admin and member
+// while ensuring at least one admin always remains.
+func (s *Service) AdminUpdateUserRole(ctx context.Context, actor store.User, targetUserID, role string) (store.User, error) {
+	if actor.Role != "admin" {
+		return store.User{}, fmt.Errorf("%w: admin role required", ErrForbidden)
+	}
+	role = strings.ToLower(strings.TrimSpace(role))
+	if role != "admin" && role != "member" {
+		return store.User{}, fmt.Errorf("%w: role must be 'admin' or 'member'", ErrValidation)
+	}
+	target, err := s.store.GetUserByID(ctx, targetUserID)
+	if err != nil {
+		return store.User{}, err
+	}
+	if target.Role == "admin" && role != "admin" {
+		admins, err := s.store.CountAdmins(ctx)
+		if err != nil {
+			return store.User{}, err
+		}
+		if admins <= 1 {
+			return store.User{}, fmt.Errorf("%w: cannot demote the last remaining admin", ErrValidation)
+		}
+	}
+	if err := s.store.UpdateUserRole(ctx, target.ID, role); err != nil {
+		return store.User{}, err
+	}
+	target.Role = role
+	if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+		ID:        uuid.NewString(),
+		ActorType: "user",
+		ActorID:   actor.Username,
+		Action:    "auth_role_change",
+		Result:    "allowed",
+		Reason:    fmt.Sprintf("updated @%s role to %s", target.Username, role),
+	}); auditErr != nil {
+		return store.User{}, fmt.Errorf("record role change audit: %w", auditErr)
+	}
+	return target, nil
 }
 
 func (s *Service) RegisterUser(ctx context.Context, username, displayName, email, password, role string) (store.User, error) {
@@ -466,6 +600,7 @@ type CreateProjectInput struct {
 	AllowedHosts          []string            `json:"allowed_hosts"`
 	Stack                 []string            `json:"stack"`
 	AutonomyMode          domain.AutonomyMode `json:"autonomy_mode"`
+	PreQAGateEnabled      *bool               `json:"pre_qa_gate_enabled"`
 	BudgetLimitUSD        float64             `json:"budget_limit_usd"`
 	DefaultIssueBudgetUSD float64             `json:"default_issue_budget_usd"`
 	SeedStarterAgents     bool                `json:"seed_starter_agents"`
@@ -612,6 +747,11 @@ func (s *Service) CreateProject(ctx context.Context, in CreateProjectInput) (sto
 		}
 	}
 
+	preQAGate := true
+	if in.PreQAGateEnabled != nil {
+		preQAGate = *in.PreQAGateEnabled
+	}
+
 	proj, err := s.store.CreateProject(ctx, store.Project{
 		ID:                     uuid.NewString(),
 		Key:                    key,
@@ -627,6 +767,7 @@ func (s *Service) CreateProject(ctx context.Context, in CreateProjectInput) (sto
 		GitCredentialEncrypted: encCred,
 		AllowedHosts:           hosts,
 		AutonomyMode:           in.AutonomyMode,
+		PreQAGateEnabled:       preQAGate,
 		BudgetLimitUSD:         in.BudgetLimitUSD,
 		DefaultIssueBudgetUSD:  in.DefaultIssueBudgetUSD,
 	})
@@ -773,6 +914,7 @@ type UpdateProjectInput struct {
 	ProtectedGlobs        *[]string            `json:"protected_globs"`
 	TestCommand           *string              `json:"test_command"`
 	PreviewCommand        *string              `json:"preview_command"`
+	PreQAGateEnabled      *bool                `json:"pre_qa_gate_enabled"`
 	BudgetLimitUSD        *float64             `json:"budget_limit_usd"`
 	DefaultIssueBudgetUSD *float64             `json:"default_issue_budget_usd"`
 }
@@ -840,6 +982,9 @@ func (s *Service) UpdateProject(ctx context.Context, keyOrID string, in UpdatePr
 	}
 	if in.PreviewCommand != nil {
 		p.PreviewCommand = strings.TrimSpace(*in.PreviewCommand)
+	}
+	if in.PreQAGateEnabled != nil {
+		p.PreQAGateEnabled = *in.PreQAGateEnabled
 	}
 	if in.BudgetLimitUSD != nil && *in.BudgetLimitUSD > 0 {
 		p.BudgetLimitUSD = *in.BudgetLimitUSD
@@ -1418,6 +1563,215 @@ func (s *Service) CreateAgent(ctx context.Context, projKeyOrID string, in Create
 	}
 	s.bus.Publish(events.Event{Type: "agent.created", ProjectID: proj.ID, EntityID: ag.ID, Payload: ag})
 	return ag, nil
+}
+
+type UpdateAgentInput struct {
+	Name         *string            `json:"name"`
+	Handle       *string            `json:"handle"`
+	Provider     *string            `json:"provider"`
+	Model        *string            `json:"model"`
+	CLICommand   *string            `json:"cli_command"`
+	Role         *domain.AgentRole  `json:"role"`
+	Discipline   *domain.Discipline `json:"discipline"`
+	EffortTier   *string            `json:"effort_tier"`
+	AvatarColor  *string            `json:"avatar_color"`
+	SystemPrompt *string            `json:"system_prompt"`
+	Status       *string            `json:"status"`
+	Enabled      *bool              `json:"enabled"`
+}
+
+func defaultCLICommandForProvider(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "claude":
+		return "claude"
+	case "gemini":
+		return "gemini"
+	case "codex":
+		return "codex"
+	case "pi":
+		return "pi"
+	case "agy":
+		return "agy"
+	default:
+		return ""
+	}
+}
+
+func (s *Service) UpdateAgent(ctx context.Context, projKeyOrID, agentID string, in UpdateAgentInput) (store.Agent, error) {
+	proj, err := s.store.GetProjectByKeyOrID(ctx, projKeyOrID)
+	if err != nil {
+		return store.Agent{}, err
+	}
+	agents, err := s.store.ListAgents(ctx, proj.ID)
+	if err != nil {
+		return store.Agent{}, err
+	}
+	var target *store.Agent
+	for i := range agents {
+		if agents[i].ID == agentID {
+			target = &agents[i]
+			break
+		}
+	}
+	if target == nil {
+		return store.Agent{}, store.ErrNotFound
+	}
+
+	if in.Name != nil && strings.TrimSpace(*in.Name) != "" {
+		target.Name = strings.TrimSpace(*in.Name)
+	}
+	if in.Handle != nil {
+		h := strings.TrimPrefix(strings.TrimSpace(*in.Handle), "@")
+		if h != "" {
+			target.Handle = h
+		}
+	}
+	providerChanged := false
+	if in.Provider != nil && strings.TrimSpace(*in.Provider) != "" {
+		p := strings.ToLower(strings.TrimSpace(*in.Provider))
+		switch p {
+		case "claude", "gemini", "codex", "pi", "agy", "custom":
+		default:
+			return store.Agent{}, fmt.Errorf("%w: unsupported provider %q", ErrValidation, p)
+		}
+		if p != target.Provider {
+			providerChanged = true
+			target.Provider = p
+		}
+	}
+	if in.Model != nil {
+		target.Model = strings.TrimSpace(*in.Model)
+	}
+	if in.CLICommand != nil {
+		cmd := strings.TrimSpace(*in.CLICommand)
+		if cmd == "" && target.Provider != "custom" {
+			cmd = defaultCLICommandForProvider(target.Provider)
+		}
+		target.CLICommand = cmd
+	} else if providerChanged {
+		if defCmd := defaultCLICommandForProvider(target.Provider); defCmd != "" {
+			target.CLICommand = defCmd
+		}
+	}
+	if in.Role != nil {
+		if !domain.ValidAgentRole(*in.Role) {
+			return store.Agent{}, fmt.Errorf("%w: invalid role", ErrValidation)
+		}
+		target.Role = *in.Role
+	}
+	if in.Discipline != nil {
+		if !domain.ValidDiscipline(*in.Discipline) {
+			return store.Agent{}, fmt.Errorf("%w: invalid discipline", ErrValidation)
+		}
+		target.Discipline = *in.Discipline
+	}
+	if in.EffortTier != nil && strings.TrimSpace(*in.EffortTier) != "" {
+		target.EffortTier = strings.TrimSpace(*in.EffortTier)
+	}
+	if in.AvatarColor != nil && strings.TrimSpace(*in.AvatarColor) != "" {
+		target.AvatarColor = strings.TrimSpace(*in.AvatarColor)
+	}
+	if in.SystemPrompt != nil {
+		target.SystemPrompt = *in.SystemPrompt
+	}
+	if in.Status != nil && strings.TrimSpace(*in.Status) != "" {
+		target.Status = strings.TrimSpace(*in.Status)
+	}
+	if in.Enabled != nil {
+		target.Enabled = *in.Enabled
+	}
+
+	updated, err := s.store.UpdateAgent(ctx, *target)
+	if err != nil {
+		return store.Agent{}, err
+	}
+	s.bus.Publish(events.Event{Type: "agent.updated", ProjectID: proj.ID, EntityID: updated.ID, Payload: updated})
+	return updated, nil
+}
+
+// BulkSwitchAgentProvider switches every agent in a project to provider (and
+// optional model), syncing their cli_command to the provider's default binary.
+func (s *Service) BulkSwitchAgentProvider(ctx context.Context, projKeyOrID, provider, model string) (int, error) {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	cliCmd := defaultCLICommandForProvider(p)
+	if cliCmd == "" {
+		return 0, fmt.Errorf("%w: unsupported provider %q (expected claude, gemini, codex, pi, or agy)", ErrValidation, provider)
+	}
+	proj, err := s.store.GetProjectByKeyOrID(ctx, projKeyOrID)
+	if err != nil {
+		return 0, err
+	}
+	agents, err := s.store.ListAgents(ctx, proj.ID)
+	if err != nil {
+		return 0, err
+	}
+	trimmedModel := strings.TrimSpace(model)
+	updatedCount := 0
+	for _, ag := range agents {
+		ag.Provider = p
+		ag.CLICommand = cliCmd
+		ag.Model = trimmedModel
+		if _, err := s.store.UpdateAgent(ctx, ag); err != nil {
+			return updatedCount, err
+		}
+		updatedCount++
+	}
+	s.bus.Publish(events.Event{Type: "agent.updated", ProjectID: proj.ID, EntityID: proj.ID})
+	return updatedCount, nil
+}
+
+// MissionControlSnapshot aggregates active, queued, and recent agent runs with
+// live telemetry totals for the Factory Floor view.
+type MissionControlSnapshot struct {
+	ActiveRuns     []store.MissionRun `json:"active_runs"`
+	QueuedRuns     []store.MissionRun `json:"queued_runs"`
+	RecentRuns     []store.MissionRun `json:"recent_runs"`
+	TotalSpendUSD  float64            `json:"total_spend_usd"`
+	BudgetLimitUSD float64            `json:"budget_limit_usd"`
+	TotalTokensIn  int64              `json:"total_tokens_in"`
+	TotalTokensOut int64              `json:"total_tokens_out"`
+	MaxConcurrent  int                `json:"max_concurrent_runs"`
+}
+
+func (s *Service) GetMissionControl(ctx context.Context, projKeyOrID string, limit int) (MissionControlSnapshot, error) {
+	proj, err := s.store.GetProjectByKeyOrID(ctx, projKeyOrID)
+	if err != nil {
+		return MissionControlSnapshot{}, err
+	}
+	runs, err := s.store.ListProjectMissionRuns(ctx, proj.ID, limit)
+	if err != nil {
+		return MissionControlSnapshot{}, err
+	}
+	totalSpend, _ := s.store.SumProjectSpendUSD(ctx, proj.ID)
+
+	snap := MissionControlSnapshot{
+		ActiveRuns:     make([]store.MissionRun, 0),
+		QueuedRuns:     make([]store.MissionRun, 0),
+		RecentRuns:     make([]store.MissionRun, 0),
+		TotalSpendUSD:  totalSpend,
+		BudgetLimitUSD: proj.BudgetLimitUSD,
+		MaxConcurrent:  proj.MaxConcurrentRuns,
+	}
+
+	for _, r := range runs {
+		snap.TotalTokensIn += r.TokensIn
+		snap.TotalTokensOut += r.TokensOut
+		switch r.Status {
+		case "running":
+			if evs, evErr := s.store.ListRunEvents(ctx, r.ID); evErr == nil {
+				if len(evs) > 80 {
+					evs = evs[len(evs)-80:]
+				}
+				r.Events = evs
+			}
+			snap.ActiveRuns = append(snap.ActiveRuns, r)
+		case "queued":
+			snap.QueuedRuns = append(snap.QueuedRuns, r)
+		default:
+			snap.RecentRuns = append(snap.RecentRuns, r)
+		}
+	}
+	return snap, nil
 }
 
 func initialsOf(name string) string {

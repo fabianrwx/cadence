@@ -71,6 +71,7 @@ type Project struct {
 	ProtectedGlobs         []string            `json:"protected_globs"`
 	TestCommand            string              `json:"test_command"`
 	PreviewCommand         string              `json:"preview_command"`
+	PreQAGateEnabled       bool                `json:"pre_qa_gate_enabled"`
 	BudgetLimitUSD         float64             `json:"budget_limit_usd"`
 	DefaultIssueBudgetUSD  float64             `json:"default_issue_budget_usd"`
 	NextIssueNumber        int64               `json:"next_issue_number"`
@@ -239,6 +240,19 @@ type RunEvent struct {
 	Kind        string          `json:"kind"`
 	PayloadJSON json.RawMessage `json:"payload"`
 	CreatedAt   string          `json:"created_at"`
+}
+
+// MissionRun enriches AgentRun with issue and agent display metadata plus
+// recent structured stream events for the Live Mission Control view.
+type MissionRun struct {
+	AgentRun
+	IssueKey         string     `json:"issue_key"`
+	IssueTitle       string     `json:"issue_title"`
+	IssueStatus      string     `json:"issue_status"`
+	AgentHandle      string     `json:"agent_handle"`
+	AgentAvatarColor string     `json:"agent_avatar_color"`
+	AgentRole        string     `json:"agent_role"`
+	Events           []RunEvent `json:"events,omitempty"`
 }
 
 type AuditEvent struct {

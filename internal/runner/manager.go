@@ -121,6 +121,19 @@ func (m *Manager) ActiveRunIDs() []string {
 	return out
 }
 
+// CancelAll terminates all active agent subprocess groups cleanly (called on daemon SIGTERM).
+func (m *Manager) CancelAll() {
+	m.mu.Lock()
+	handles := make([]RunHandle, 0, len(m.active))
+	for _, h := range m.active {
+		handles = append(handles, h)
+	}
+	m.mu.Unlock()
+	for _, h := range handles {
+		_ = h.Cancel()
+	}
+}
+
 // Dispatch starts a structured agent run inside the issue's isolated worktree
 // (provisioning the worktree automatically when project.RootDir is a Git repo).
 func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRun, error) {

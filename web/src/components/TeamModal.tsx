@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Check, Copy, Link2, Shield, Trash2, UserPlus, Users, X } from 'lucide-react'
+import { Check, Copy, KeyRound, Link2, Shield, Trash2, UserPlus, Users, X } from 'lucide-react'
 import { api } from '../api'
 import type { User } from '../types'
 
@@ -11,6 +11,9 @@ export function TeamModal({ currentUser, onClose }: { currentUser: User; onClose
   const [expiresHours, setExpiresHours] = useState(72)
   const [createdLink, setCreatedLink] = useState<{ url: string; token: string; role: string } | null>(null)
   const [copied, setCopied] = useState(false)
+  const [resetUserId, setResetUserId] = useState<string | null>(null)
+  const [resetPassword, setResetPassword] = useState('')
+  const [statusMsg, setStatusMsg] = useState('')
   const [errMsg, setErrMsg] = useState('')
 
   const usersQuery = useQuery({ queryKey: ['team-users'], queryFn: api.listTeamUsers })
@@ -44,7 +47,31 @@ export function TeamModal({ currentUser, onClose }: { currentUser: User; onClose
     mutationFn: (id: string) => api.deleteTeamUser(id),
     onSuccess: () => {
       setErrMsg('')
+      setStatusMsg('User removed and sessions revoked.')
       void qc.invalidateQueries({ queryKey: ['team-users'] })
+    },
+    onError: (e: Error) => setErrMsg(e.message),
+  })
+
+  const roleMut = useMutation({
+    mutationFn: ({ id, nextRole }: { id: string; nextRole: string }) =>
+      api.adminUpdateUserRole(id, nextRole),
+    onSuccess: (u) => {
+      setErrMsg('')
+      setStatusMsg(`Updated @${u.username} role to ${u.role}.`)
+      void qc.invalidateQueries({ queryKey: ['team-users'] })
+    },
+    onError: (e: Error) => setErrMsg(e.message),
+  })
+
+  const resetPwMut = useMutation({
+    mutationFn: ({ id, pw }: { id: string; pw: string }) =>
+      api.adminResetUserPassword(id, pw),
+    onSuccess: () => {
+      setErrMsg('')
+      setResetUserId(null)
+      setResetPassword('')
+      setStatusMsg('Password reset cleanly and all active sessions for that user were revoked.')
     },
     onError: (e: Error) => setErrMsg(e.message),
   })
@@ -73,6 +100,11 @@ export function TeamModal({ currentUser, onClose }: { currentUser: User; onClose
         </div>
 
         <div className="p-5 space-y-5 overflow-y-auto">
+          {statusMsg && (
+            <div className="p-2.5 rounded border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 font-semibold">
+              {statusMsg}
+            </div>
+          )}
           {errMsg && (
             <div className="p-2.5 rounded border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300">
               {errMsg}
@@ -184,42 +216,99 @@ export function TeamModal({ currentUser, onClose }: { currentUser: User; onClose
             <h3 className="text-xs font-bold text-[var(--text-primary)]">Team Members ({users.length})</h3>
             <div className="rounded-md border border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)] bg-[var(--bg-card)]">
               {users.map((u) => (
-                <div key={u.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="w-7 h-7 rounded-full bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900 inline-flex items-center justify-center text-[11px] font-bold shrink-0">
-                      {u.avatar_initials}
-                    </span>
-                    <div className="min-w-0">
-                      <div className="font-semibold text-[var(--text-primary)] truncate">
-                        {u.display_name}{' '}
-                        <span className="font-mono font-normal text-[var(--text-muted)]">@{u.username}</span>
+                <div key={u.id} className="px-3.5 py-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-7 h-7 rounded-full bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900 inline-flex items-center justify-center text-[11px] font-bold shrink-0">
+                        {u.avatar_initials}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="font-semibold text-[var(--text-primary)] truncate">
+                          {u.display_name}{' '}
+                          <span className="font-mono font-normal text-[var(--text-muted)]">@{u.username}</span>
+                        </div>
+                        {u.email && <div className="text-[11px] text-[var(--text-muted)] truncate">{u.email}</div>}
                       </div>
-                      {u.email && <div className="text-[11px] text-[var(--text-muted)] truncate">{u.email}</div>}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {u.id === currentUser.id ? (
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                            u.role === 'admin'
+                              ? 'bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300'
+                              : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                          }`}
+                        >
+                          {u.role === 'admin' && <Shield className="w-2.5 h-2.5" />}
+                          {u.role}
+                        </span>
+                      ) : (
+                        <>
+                          <select
+                            aria-label={`Role for ${u.username}`}
+                            value={u.role}
+                            disabled={roleMut.isPending}
+                            onChange={(e) => roleMut.mutate({ id: u.id, nextRole: e.target.value })}
+                            className="px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] font-semibold uppercase"
+                          >
+                            <option value="member">Member</option>
+                            <option value="admin">Admin</option>
+                          </select>
+                          <button
+                            type="button"
+                            title={`Reset password for @${u.username}`}
+                            onClick={() => {
+                              setResetUserId(resetUserId === u.id ? null : u.id)
+                              setResetPassword('')
+                            }}
+                            className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--brand)] hover:bg-[var(--bg-subtle)]"
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            title={`Remove @${u.username}`}
+                            disabled={deleteUserMut.isPending}
+                            onClick={() => deleteUserMut.mutate(u.id)}
+                            className="p-1 rounded text-[var(--text-muted)] hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      )}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                        u.role === 'admin'
-                          ? 'bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300'
-                          : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                      }`}
+                  {resetUserId === u.id && (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault()
+                        if (resetPassword.length >= 8) {
+                          resetPwMut.mutate({ id: u.id, pw: resetPassword })
+                        }
+                      }}
+                      className="flex items-center gap-2 pt-1"
                     >
-                      {u.role === 'admin' && <Shield className="w-2.5 h-2.5" />}
-                      {u.role}
-                    </span>
-                    {u.id !== currentUser.id && (
+                      <input
+                        id={`reset-pw-${u.username}`}
+                        name="new_password"
+                        type="password"
+                        minLength={8}
+                        required
+                        autoFocus
+                        value={resetPassword}
+                        onChange={(e) => setResetPassword(e.target.value)}
+                        placeholder={`New password for @${u.username} (min 8 chars)`}
+                        className="flex-1 px-2.5 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)]"
+                      />
                       <button
-                        type="button"
-                        title={`Remove @${u.username}`}
-                        disabled={deleteUserMut.isPending}
-                        onClick={() => deleteUserMut.mutate(u.id)}
-                        className="p-1 rounded text-[var(--text-muted)] hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
+                        type="submit"
+                        disabled={resetPassword.length < 8 || resetPwMut.isPending}
+                        className="px-3 py-1.5 rounded bg-[var(--brand)] text-white font-semibold disabled:opacity-40"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        Reset Password
                       </button>
-                    )}
-                  </div>
+                    </form>
+                  )}
                 </div>
               ))}
             </div>
