@@ -12,6 +12,7 @@ import {
   RefreshCw,
   Terminal,
   Trash2,
+  Wrench,
   X,
 } from 'lucide-react'
 import { api } from '../api'
@@ -25,6 +26,8 @@ export function AgentRuntimesPanel({
 }) {
   const qc = useQueryClient()
   const [busyRuntimeId, setBusyRuntimeId] = useState<string | null>(null)
+  const [busyToolchainId, setBusyToolchainId] = useState<string | null>(null)
+  const [toolchainVersions, setToolchainVersions] = useState<Record<string, string>>({})
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({})
   const [statusMsg, setStatusMsg] = useState('')
   const [errMsg, setErrMsg] = useState('')
@@ -64,6 +67,39 @@ export function AgentRuntimesPanel({
     onSettled: () => setBusyRuntimeId(null),
   })
 
+  const installToolchainMut = useMutation({
+    mutationFn: ({ id, version }: { id: string; version?: string }) =>
+      api.installToolchain(id, version),
+    onMutate: ({ id }) => {
+      setBusyToolchainId(id)
+      setErrMsg('')
+      setStatusMsg('')
+    },
+    onSuccess: (tc) => {
+      setStatusMsg(
+        `${tc.name}${tc.installed_version ? ` (${tc.installed_version})` : ''} installed into persistent mise storage.`,
+      )
+      void qc.invalidateQueries({ queryKey: ['agent-runtimes'] })
+    },
+    onError: (e: Error) => setErrMsg(e.message),
+    onSettled: () => setBusyToolchainId(null),
+  })
+
+  const uninstallToolchainMut = useMutation({
+    mutationFn: (id: string) => api.uninstallToolchain(id),
+    onMutate: (id) => {
+      setBusyToolchainId(id)
+      setErrMsg('')
+      setStatusMsg('')
+    },
+    onSuccess: (tc) => {
+      setStatusMsg(`${tc.name} removed from managed mise storage.`)
+      void qc.invalidateQueries({ queryKey: ['agent-runtimes'] })
+    },
+    onError: (e: Error) => setErrMsg(e.message),
+    onSettled: () => setBusyToolchainId(null),
+  })
+
   const saveKeyMut = useMutation({
     mutationFn: ({ envVar, value }: { envVar: string; value: string }) =>
       api.setProviderKey(envVar, value),
@@ -88,6 +124,7 @@ export function AgentRuntimesPanel({
 
   const report = reportQuery.data
   const runtimes = report?.runtimes ?? []
+  const toolchains = report?.toolchains ?? []
   const providerKeys = report?.provider_keys ?? []
 
   const body = (
@@ -256,7 +293,134 @@ export function AgentRuntimesPanel({
         </div>
       </div>
 
-      {/* 2. Provider API Keys (Env Vars + Encrypted Vault) */}
+      {/* 2. Language & Build Toolchains (mise) */}
+      <div className="space-y-2.5">
+        <div>
+          <h3 className="text-xs font-bold text-[var(--text-primary)] flex items-center gap-1.5">
+            <Wrench className="w-3.5 h-3.5 text-[var(--brand)]" />
+            Language &amp; Build Toolchains
+          </h3>
+          <p className="text-[11px] text-[var(--text-muted)]">
+            Install SDKs (Go, Python, Rust, Bun, Java) into persistent{' '}
+            <code className="font-mono">{report?.mise_dir || '<data-dir>/mise'}</code> storage via{' '}
+            <code className="font-mono">mise</code> so cloned repositories can build and run tests across container redeploys.
+          </p>
+        </div>
+
+        {report && !report.mise_available && (
+          <div className="flex items-start gap-2 p-3 rounded border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              <code className="font-mono font-bold">mise</code> was not found on this host&apos;s PATH. One-click toolchain installs require <code className="font-mono">mise</code> (pre-installed in the official Cadence Docker image). Toolchains already on PATH are still detected below.
+            </span>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {toolchains.map((tc) => {
+            const isBusy = busyToolchainId === tc.id
+            const verDraft = toolchainVersions[tc.id] ?? ''
+            return (
+              <div
+                key={tc.id}
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] p-3.5 flex flex-col justify-between gap-3"
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="font-bold text-[var(--text-primary)] flex items-center gap-1.5">
+                        <span>{tc.name}</span>
+                        {tc.installed_version && (
+                          <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+                            v{tc.installed_version}
+                          </span>
+                        )}
+                      </div>
+                      <div className="font-mono text-[10px] text-[var(--text-muted)]">
+                        {tc.binary} · {tc.mise_tool}@{verDraft.trim() || tc.default_version}
+                      </div>
+                    </div>
+                    <span
+                      className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                        tc.installed
+                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                          : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                      }`}
+                    >
+                      {tc.installed
+                        ? tc.install_source === 'managed'
+                          ? 'Installed (Managed)'
+                          : 'Installed (PATH)'
+                        : 'Not Installed'}
+                    </span>
+                  </div>
+
+                  <p className="text-[11px] text-[var(--text-secondary)]">{tc.description}</p>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]">
+                  <input
+                    id={`toolchain-version-${tc.id}`}
+                    name={`toolchain-version-${tc.id}`}
+                    aria-label={`${tc.name} version`}
+                    value={verDraft}
+                    onChange={(e) =>
+                      setToolchainVersions((prev) => ({ ...prev, [tc.id]: e.target.value }))
+                    }
+                    placeholder={tc.default_version}
+                    disabled={Boolean(busyToolchainId) || !report?.mise_available}
+                    className="w-24 font-mono text-[10px] px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-primary)] focus:border-[var(--brand)] focus:outline-none disabled:opacity-50"
+                  />
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {tc.install_source === 'managed' && (
+                      <button
+                        type="button"
+                        disabled={Boolean(busyToolchainId)}
+                        onClick={() => uninstallToolchainMut.mutate(tc.id)}
+                        title={`Uninstall managed ${tc.name}`}
+                        className="p-1.5 rounded border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-red-600 hover:border-red-300 disabled:opacity-40"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={Boolean(busyToolchainId) || !report?.mise_available}
+                      onClick={() =>
+                        installToolchainMut.mutate({
+                          id: tc.id,
+                          version: verDraft.trim() || undefined,
+                        })
+                      }
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] font-semibold transition disabled:opacity-40 ${
+                        tc.installed
+                          ? 'border border-[var(--border-strong)] bg-[var(--bg-canvas)] hover:border-[var(--brand)] text-[var(--text-primary)]'
+                          : 'bg-[var(--brand)] text-white hover:bg-[var(--brand-hover)]'
+                      }`}
+                    >
+                      {isBusy ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Download className="w-3 h-3" />
+                      )}
+                      {isBusy
+                        ? 'Installing...'
+                        : tc.install_source === 'managed'
+                          ? 'Update'
+                          : tc.installed
+                            ? 'Install Managed'
+                            : `Install ${tc.name}`}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      </div>
+
+      {/* 3. Provider API Keys (Env Vars + Encrypted Vault) */}
       <div className="space-y-2.5">
         <div>
           <h3 className="text-xs font-bold text-[var(--text-primary)] flex items-center gap-1.5">

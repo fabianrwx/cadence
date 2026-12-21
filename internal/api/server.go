@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -128,6 +129,8 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	apiMux.HandleFunc("GET /api/system/agent-runtimes", s.handleListAgentRuntimes)
 	apiMux.HandleFunc("POST /api/system/agent-runtimes/{id}/install", s.handleInstallAgentRuntime)
 	apiMux.HandleFunc("DELETE /api/system/agent-runtimes/{id}", s.handleUninstallAgentRuntime)
+	apiMux.HandleFunc("POST /api/system/toolchains/{id}/install", s.handleInstallToolchain)
+	apiMux.HandleFunc("DELETE /api/system/toolchains/{id}", s.handleUninstallToolchain)
 	apiMux.HandleFunc("PUT /api/system/provider-keys/{envVar}", s.handleSetProviderKey)
 	apiMux.HandleFunc("DELETE /api/system/provider-keys/{envVar}", s.handleDeleteProviderKey)
 
@@ -542,6 +545,35 @@ func (s *Server) handleInstallAgentRuntime(w http.ResponseWriter, r *http.Reques
 func (s *Server) handleUninstallAgentRuntime(w http.ResponseWriter, r *http.Request) {
 	actor, _ := r.Context().Value(userCtxKey).(store.User)
 	status, err := s.svc.UninstallAgentRuntime(r.Context(), actor, r.PathValue("id"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) handleInstallToolchain(w http.ResponseWriter, r *http.Request) {
+	actor, _ := r.Context().Value(userCtxKey).(store.User)
+	var req struct {
+		Version string `json:"version"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+	}
+	status, err := s.svc.InstallLanguageToolchain(r.Context(), actor, r.PathValue("id"), req.Version)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) handleUninstallToolchain(w http.ResponseWriter, r *http.Request) {
+	actor, _ := r.Context().Value(userCtxKey).(store.User)
+	status, err := s.svc.UninstallLanguageToolchain(r.Context(), actor, r.PathValue("id"))
 	if err != nil {
 		writeServiceError(w, err)
 		return

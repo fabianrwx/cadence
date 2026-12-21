@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -60,12 +62,36 @@ type AgentRuntimeStatus struct {
 	AuthSource    string `json:"auth_source"` // "env" | "vault" | "local_auth" | "missing"
 }
 
+// LanguageToolchainSpec defines one hardcoded, allowlisted language/build
+// toolchain that Cadence can detect and install into persistent <data-dir>/mise
+// storage via mise so cloned repositories can build and run tests.
+type LanguageToolchainSpec struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Description    string `json:"description"`
+	Binary         string `json:"binary"`
+	MiseTool       string `json:"mise_tool"`
+	DefaultVersion string `json:"default_version"`
+}
+
+// LanguageToolchainStatus combines catalog metadata with live binary/shim detection.
+type LanguageToolchainStatus struct {
+	LanguageToolchainSpec
+	Installed        bool   `json:"installed"`
+	InstallSource    string `json:"install_source,omitempty"` // "managed" | "path" | ""
+	InstalledVersion string `json:"installed_version,omitempty"`
+	BinaryPath       string `json:"binary_path,omitempty"`
+}
+
 // AgentRuntimesReport is the admin-facing snapshot returned by GET /api/system/agent-runtimes.
 type AgentRuntimesReport struct {
-	ToolsDir     string               `json:"tools_dir"`
-	NPMAvailable bool                 `json:"npm_available"`
-	Runtimes     []AgentRuntimeStatus `json:"runtimes"`
-	ProviderKeys []ProviderKeyStatus  `json:"provider_keys"`
+	ToolsDir      string                    `json:"tools_dir"`
+	NPMAvailable  bool                      `json:"npm_available"`
+	MiseDir       string                    `json:"mise_dir"`
+	MiseAvailable bool                      `json:"mise_available"`
+	Runtimes      []AgentRuntimeStatus      `json:"runtimes"`
+	Toolchains    []LanguageToolchainStatus `json:"toolchains"`
+	ProviderKeys  []ProviderKeyStatus       `json:"provider_keys"`
 }
 
 var agentRuntimeCatalog = []AgentRuntimeSpec{
@@ -121,6 +147,67 @@ var agentRuntimeCatalog = []AgentRuntimeSpec{
 	},
 }
 
+var languageToolchainCatalog = []LanguageToolchainSpec{
+	{
+		ID:             "go",
+		Name:           "Go",
+		Description:    "Go compiler & toolchain (go build, go test, go vet) for Go repositories.",
+		Binary:         "go",
+		MiseTool:       "go",
+		DefaultVersion: "latest",
+	},
+	{
+		ID:             "python",
+		Name:           "Python",
+		Description:    "Python 3 runtime and pip for backend services, scripts, and pytest suites.",
+		Binary:         "python3",
+		MiseTool:       "python",
+		DefaultVersion: "latest",
+	},
+	{
+		ID:             "uv",
+		Name:           "uv (Python)",
+		Description:    "Fast Python package & virtualenv manager (uv sync, uv run pytest).",
+		Binary:         "uv",
+		MiseTool:       "uv",
+		DefaultVersion: "latest",
+	},
+	{
+		ID:             "rust",
+		Name:           "Rust",
+		Description:    "Rust toolchain (cargo, rustc) for Rust binaries, libraries, and cargo test.",
+		Binary:         "cargo",
+		MiseTool:       "rust",
+		DefaultVersion: "latest",
+	},
+	{
+		ID:             "bun",
+		Name:           "Bun",
+		Description:    "Fast all-in-one JavaScript/TypeScript runtime, package manager, and test runner.",
+		Binary:         "bun",
+		MiseTool:       "bun",
+		DefaultVersion: "latest",
+	},
+	{
+		ID:             "java",
+		Name:           "Java (JDK)",
+		Description:    "Temurin OpenJDK for Maven, Gradle, and JVM services.",
+		Binary:         "java",
+		MiseTool:       "java",
+		DefaultVersion: "temurin-21",
+	},
+	{
+		ID:             "node",
+		Name:           "Node.js",
+		Description:    "Node.js LTS & npm (pre-installed in the official Cadence Docker image).",
+		Binary:         "node",
+		MiseTool:       "node",
+		DefaultVersion: "22",
+	},
+}
+
+var validToolchainVersionRe = regexp.MustCompile(`^(latest|lts|[a-z]+-[0-9]+(\.[0-9]+){0,2}|[0-9]+(\.[0-9]+){0,2})$`)
+
 var allowedProviderKeys = []ProviderKeySpec{
 	{EnvVar: "ANTHROPIC_API_KEY", Label: "Anthropic (Claude / Pi)", Hint: "sk-ant-..."},
 	{EnvVar: "GEMINI_API_KEY", Label: "Google Gemini (Gemini CLI / Pi)", Hint: "AIza..."},
@@ -135,6 +222,16 @@ func lookupRuntimeSpec(id string) (AgentRuntimeSpec, bool) {
 		}
 	}
 	return AgentRuntimeSpec{}, false
+}
+
+func lookupToolchainSpec(id string) (LanguageToolchainSpec, bool) {
+	id = strings.ToLower(strings.TrimSpace(id))
+	for _, tc := range languageToolchainCatalog {
+		if tc.ID == id {
+			return tc, true
+		}
+	}
+	return LanguageToolchainSpec{}, false
 }
 
 func lookupProviderKeySpec(envVar string) (ProviderKeySpec, bool) {
@@ -155,9 +252,23 @@ func (s *Service) SetToolsDir(dir string) {
 
 func (s *Service) ToolsDir() string { return s.toolsDir }
 
+// SetMiseDir configures the persistent directory (<data-dir>/mise) where
+// Cadence installs managed language toolchains via mise so they survive
+// container restarts and redeploys.
+func (s *Service) SetMiseDir(dir string) {
+	s.miseDir = strings.TrimSpace(dir)
+}
+
+func (s *Service) MiseDir() string { return s.miseDir }
+
 // SetNPMCommand overrides the npm executable path (primarily for deterministic tests).
 func (s *Service) SetNPMCommand(bin string) {
 	s.npmCommand = strings.TrimSpace(bin)
+}
+
+// SetMiseCommand overrides the mise executable path (primarily for deterministic tests).
+func (s *Service) SetMiseCommand(bin string) {
+	s.miseCommand = strings.TrimSpace(bin)
 }
 
 func (s *Service) npmBinary() string {
@@ -165,6 +276,63 @@ func (s *Service) npmBinary() string {
 		return s.npmCommand
 	}
 	return "npm"
+}
+
+func (s *Service) miseBinary() string {
+	if s.miseCommand != "" {
+		return s.miseCommand
+	}
+	return "mise"
+}
+
+func (s *Service) miseShimsDir() string {
+	if s.miseDir == "" {
+		return ""
+	}
+	return filepath.Join(s.miseDir, "shims")
+}
+
+func (s *Service) detectManagedMiseVersion(miseTool string) string {
+	if s.miseDir == "" {
+		return ""
+	}
+	entries, err := os.ReadDir(filepath.Join(s.miseDir, "installs", miseTool))
+	if err != nil {
+		return ""
+	}
+	var versions []string
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() || strings.HasPrefix(name, ".") || name == "latest" {
+			continue
+		}
+		versions = append(versions, name)
+	}
+	if len(versions) == 0 {
+		return ""
+	}
+	sort.Strings(versions)
+	return versions[len(versions)-1]
+}
+
+func (s *Service) buildToolchainStatus(spec LanguageToolchainSpec) LanguageToolchainStatus {
+	st := LanguageToolchainStatus{LanguageToolchainSpec: spec}
+	if shimsDir := s.miseShimsDir(); shimsDir != "" {
+		candidate := filepath.Join(shimsDir, spec.Binary)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			st.Installed = true
+			st.InstallSource = "managed"
+			st.BinaryPath = candidate
+			st.InstalledVersion = s.detectManagedMiseVersion(spec.MiseTool)
+			return st
+		}
+	}
+	if p, err := exec.LookPath(spec.Binary); err == nil && p != "" {
+		st.Installed = true
+		st.InstallSource = "path"
+		st.BinaryPath = p
+	}
+	return st
 }
 
 func (s *Service) toolsBinDir() string {
@@ -288,12 +456,20 @@ func (s *Service) ListAgentRuntimes(ctx context.Context, actor store.User) (Agen
 	for _, spec := range agentRuntimeCatalog {
 		runtimes = append(runtimes, s.buildRuntimeStatus(spec, keyMap))
 	}
+	toolchains := make([]LanguageToolchainStatus, 0, len(languageToolchainCatalog))
+	for _, spec := range languageToolchainCatalog {
+		toolchains = append(toolchains, s.buildToolchainStatus(spec))
+	}
 	_, npmErr := exec.LookPath(s.npmBinary())
+	_, miseErr := exec.LookPath(s.miseBinary())
 	return AgentRuntimesReport{
-		ToolsDir:     s.toolsDir,
-		NPMAvailable: npmErr == nil,
-		Runtimes:     runtimes,
-		ProviderKeys: keys,
+		ToolsDir:      s.toolsDir,
+		NPMAvailable:  npmErr == nil,
+		MiseDir:       s.miseDir,
+		MiseAvailable: miseErr == nil,
+		Runtimes:      runtimes,
+		Toolchains:    toolchains,
+		ProviderKeys:  keys,
 	}, nil
 }
 
@@ -469,6 +645,191 @@ func (s *Service) UninstallAgentRuntime(ctx context.Context, actor store.User, r
 		return AgentRuntimeStatus{}, err
 	}
 	return s.buildRuntimeStatus(spec, keyMap), nil
+}
+
+func scrubbedMiseEnv(miseDir string) []string {
+	allowed := []string{
+		"PATH=", "HOME=", "USER=", "TMPDIR=", "LANG=", "LC_",
+		"HTTPS_PROXY=", "HTTP_PROXY=", "NO_PROXY=", "SSL_CERT_",
+		"GOPATH=", "GOCACHE=", "GOMODCACHE=", "CARGO_HOME=", "RUSTUP_HOME=", "UV_CACHE_DIR=",
+	}
+	cacheDir := filepath.Join(filepath.Dir(miseDir), "cache", "mise")
+	out := []string{
+		"CI=1",
+		"MISE_YES=1",
+		"MISE_DATA_DIR=" + miseDir,
+		"MISE_CONFIG_DIR=" + filepath.Join(miseDir, "config"),
+		"MISE_STATE_DIR=" + filepath.Join(miseDir, "state"),
+		"MISE_CACHE_DIR=" + cacheDir,
+	}
+	for _, kv := range os.Environ() {
+		for _, p := range allowed {
+			if strings.HasPrefix(kv, p) {
+				out = append(out, kv)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func runMise(ctx context.Context, miseBin, miseDir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, miseBin, args...)
+	cmd.Env = scrubbedMiseEnv(miseDir)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 3 * time.Second
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+// InstallLanguageToolchain installs one hardcoded, allowlisted language/build
+// toolchain into persistent <data-dir>/mise storage via mise (admin-only,
+// outside any DB transaction).
+func (s *Service) InstallLanguageToolchain(ctx context.Context, actor store.User, toolchainID, version string) (LanguageToolchainStatus, error) {
+	if actor.Role != "admin" {
+		return LanguageToolchainStatus{}, fmt.Errorf("%w: admin role required", ErrForbidden)
+	}
+	spec, ok := lookupToolchainSpec(toolchainID)
+	if !ok {
+		return LanguageToolchainStatus{}, fmt.Errorf("%w: unknown language toolchain %q", ErrValidation, toolchainID)
+	}
+	ver := strings.TrimSpace(version)
+	if ver == "" {
+		ver = spec.DefaultVersion
+	}
+	if !validToolchainVersionRe.MatchString(ver) {
+		return LanguageToolchainStatus{}, fmt.Errorf("%w: invalid toolchain version %q", ErrValidation, ver)
+	}
+	if s.miseDir == "" {
+		return LanguageToolchainStatus{}, fmt.Errorf("%w: managed mise directory is not configured", ErrValidation)
+	}
+	miseBin := s.miseBinary()
+	if _, err := exec.LookPath(miseBin); err != nil {
+		return LanguageToolchainStatus{}, fmt.Errorf("%w: mise is not installed in this environment", ErrValidation)
+	}
+
+	release, err := s.acquireRuntimeLock("toolchain:" + spec.ID)
+	if err != nil {
+		return LanguageToolchainStatus{}, err
+	}
+	defer release()
+
+	for _, dir := range []string{
+		s.miseDir,
+		filepath.Join(s.miseDir, "config"),
+		filepath.Join(s.miseDir, "state"),
+		filepath.Join(filepath.Dir(s.miseDir), "cache", "mise"),
+	} {
+		if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
+			return LanguageToolchainStatus{}, fmt.Errorf("create mise directory: %w", mkErr)
+		}
+	}
+
+	target := spec.MiseTool + "@" + ver
+	installCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+
+	out, runErr := runMise(installCtx, miseBin, s.miseDir, "use", "--global", "--", target)
+	if runErr != nil {
+		reason := out
+		if len(reason) > 400 {
+			reason = reason[len(reason)-400:]
+		}
+		if reason == "" {
+			reason = runErr.Error()
+		}
+		if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+			ID:        uuid.NewString(),
+			ActorType: "user",
+			ActorID:   actor.Username,
+			Action:    "toolchain_install",
+			Result:    "error",
+			Reason:    target + ": " + reason,
+		}); auditErr != nil {
+			return LanguageToolchainStatus{}, fmt.Errorf("install %s failed (%s) and audit failed: %w", spec.Name, reason, auditErr)
+		}
+		return LanguageToolchainStatus{}, fmt.Errorf("%w: install %s failed: %s", ErrGitOperation, spec.Name, reason)
+	}
+
+	// Ensure shims are materialized immediately in <miseDir>/shims.
+	_, _ = runMise(installCtx, miseBin, s.miseDir, "reshim", "--force")
+
+	if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+		ID:        uuid.NewString(),
+		ActorType: "user",
+		ActorID:   actor.Username,
+		Action:    "toolchain_install",
+		Result:    "allowed",
+		Reason:    fmt.Sprintf("installed %s into %s", target, s.miseDir),
+	}); auditErr != nil {
+		return LanguageToolchainStatus{}, fmt.Errorf("record toolchain install audit: %w", auditErr)
+	}
+
+	return s.buildToolchainStatus(spec), nil
+}
+
+// UninstallLanguageToolchain removes a mise-managed language toolchain from
+// <data-dir>/mise (admin-only, outside any DB transaction).
+func (s *Service) UninstallLanguageToolchain(ctx context.Context, actor store.User, toolchainID string) (LanguageToolchainStatus, error) {
+	if actor.Role != "admin" {
+		return LanguageToolchainStatus{}, fmt.Errorf("%w: admin role required", ErrForbidden)
+	}
+	spec, ok := lookupToolchainSpec(toolchainID)
+	if !ok {
+		return LanguageToolchainStatus{}, fmt.Errorf("%w: unknown language toolchain %q", ErrValidation, toolchainID)
+	}
+	if s.miseDir == "" {
+		return LanguageToolchainStatus{}, fmt.Errorf("%w: managed mise directory is not configured", ErrValidation)
+	}
+	miseBin := s.miseBinary()
+	if _, err := exec.LookPath(miseBin); err != nil {
+		return LanguageToolchainStatus{}, fmt.Errorf("%w: mise is not installed in this environment", ErrValidation)
+	}
+
+	release, err := s.acquireRuntimeLock("toolchain:" + spec.ID)
+	if err != nil {
+		return LanguageToolchainStatus{}, err
+	}
+	defer release()
+
+	unCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	// Remove from global config and prune installed versions; fall back to
+	// uninstall --all if the tool was installed outside global config.
+	out, unuseErr := runMise(unCtx, miseBin, s.miseDir, "unuse", "--global", "--", spec.MiseTool)
+	if unuseErr != nil {
+		if out2, unErr2 := runMise(unCtx, miseBin, s.miseDir, "uninstall", "--all", "--", spec.MiseTool); unErr2 != nil {
+			reason := out2
+			if reason == "" {
+				reason = out
+			}
+			if reason == "" {
+				reason = unErr2.Error()
+			}
+			return LanguageToolchainStatus{}, fmt.Errorf("%w: uninstall %s failed: %s", ErrGitOperation, spec.Name, reason)
+		}
+	}
+	_, _ = runMise(unCtx, miseBin, s.miseDir, "reshim", "--force")
+
+	if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+		ID:        uuid.NewString(),
+		ActorType: "user",
+		ActorID:   actor.Username,
+		Action:    "toolchain_uninstall",
+		Result:    "allowed",
+		Reason:    fmt.Sprintf("uninstalled %s from %s", spec.MiseTool, s.miseDir),
+	}); auditErr != nil {
+		return LanguageToolchainStatus{}, fmt.Errorf("record toolchain uninstall audit: %w", auditErr)
+	}
+
+	return s.buildToolchainStatus(spec), nil
 }
 
 // SetProviderKey encrypts and stores an allowlisted LLM API key in SQLite

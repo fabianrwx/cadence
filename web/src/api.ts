@@ -14,6 +14,7 @@ import type {
   IssueComment,
   IssueDependency,
   IssueDetailBundle,
+  LanguageToolchainStatus,
   MissionControlSnapshot,
   PreviewAnnotation,
   PreviewInstance,
@@ -115,6 +116,15 @@ export const api = {
     }),
   uninstallAgentRuntime: (id: string) =>
     request<AgentRuntimeStatus>(`/api/system/agent-runtimes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  installToolchain: (id: string, version?: string) =>
+    request<LanguageToolchainStatus>(`/api/system/toolchains/${encodeURIComponent(id)}/install`, {
+      method: 'POST',
+      body: JSON.stringify(version ? { version } : {}),
+    }),
+  uninstallToolchain: (id: string) =>
+    request<LanguageToolchainStatus>(`/api/system/toolchains/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
   setProviderKey: (envVar: string, value: string) =>

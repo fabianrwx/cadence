@@ -200,3 +200,191 @@ func TestAgentRuntimeConcurrentInstallConflict(t *testing.T) {
 		t.Fatalf("expected 1 winner and 2 conflicts for concurrent runtime install, got wins=%d conflicts=%d", wins, conflicts)
 	}
 }
+
+func writeFakeMise(t *testing.T, sleepSec string) string {
+	t.Helper()
+	scriptPath := filepath.Join(t.TempDir(), "fake-mise")
+	script := `#!/bin/sh
+set -e
+ACTION="$1"
+shift
+`
+	if sleepSec != "" {
+		script += "if [ \"$ACTION\" = \"use\" ]; then sleep " + sleepSec + "; fi\n"
+	}
+	script += `
+if [ "$ACTION" = "reshim" ]; then
+  exit 0
+fi
+TARGET=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --global|-g|--all|-a|--)
+      shift
+      ;;
+    *)
+      TARGET="$1"
+      shift
+      ;;
+  esac
+done
+TOOL="${TARGET%@*}"
+VER="${TARGET#*@}"
+if [ "$VER" = "$TOOL" ] || [ "$VER" = "latest" ]; then
+  VER="1.27.5"
+fi
+BIN="$TOOL"
+case "$TOOL" in
+  go) BIN="go" ;;
+  python) BIN="python3" ;;
+  uv) BIN="uv" ;;
+  rust) BIN="cargo" ;;
+  bun) BIN="bun" ;;
+  java) BIN="java" ;;
+  node) BIN="node" ;;
+  *) echo "unexpected tool $TOOL" >&2; exit 2 ;;
+esac
+if [ "$ACTION" = "use" ]; then
+  mkdir -p "$MISE_DATA_DIR/shims" "$MISE_DATA_DIR/installs/$TOOL/$VER/bin"
+  printf '#!/bin/sh\necho %s\n' "$VER" > "$MISE_DATA_DIR/shims/$BIN"
+  chmod +x "$MISE_DATA_DIR/shims/$BIN"
+elif [ "$ACTION" = "unuse" ] || [ "$ACTION" = "uninstall" ]; then
+  rm -f "$MISE_DATA_DIR/shims/$BIN"
+  rm -rf "$MISE_DATA_DIR/installs/$TOOL"
+else
+  exit 3
+fi
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return scriptPath
+}
+
+func TestLanguageToolchainCatalogInstallUninstallRBACAndValidation(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestService(t)
+	miseDir := filepath.Join(t.TempDir(), "mise")
+	svc.SetMiseDir(miseDir)
+	svc.SetMiseCommand(writeFakeMise(t, ""))
+
+	admin, err := svc.RegisterUser(ctx, "admin", "Admin", "a@co.dev", "admin-pass-123", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := svc.RegisterUser(ctx, "member", "Member", "m@co.dev", "member-pass-123", "member")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-admin RBAC enforcement.
+	if _, err := svc.InstallLanguageToolchain(ctx, member, "go", ""); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for member InstallLanguageToolchain, got %v", err)
+	}
+	if _, err := svc.UninstallLanguageToolchain(ctx, member, "go"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for member UninstallLanguageToolchain, got %v", err)
+	}
+
+	// Strict allowlist + version validation reject unknown tools & shell/flag injection.
+	if _, err := svc.InstallLanguageToolchain(ctx, admin, "evil;id", ""); !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected ErrValidation for unknown toolchain, got %v", err)
+	}
+	for _, badVer := range []string{"1.24;rm -rf /", "--global", "../etc", "1.2.3.4", "latest && id"} {
+		if _, err := svc.InstallLanguageToolchain(ctx, admin, "go", badVer); !errors.Is(err, ErrValidation) {
+			t.Fatalf("expected ErrValidation for bad version %q, got %v", badVer, err)
+		}
+	}
+
+	// Install pinned Go toolchain into managed miseDir.
+	tc, err := svc.InstallLanguageToolchain(ctx, admin, "go", "1.24.2")
+	if err != nil {
+		t.Fatalf("InstallLanguageToolchain(go): %v", err)
+	}
+	if !tc.Installed || tc.InstallSource != "managed" || tc.InstalledVersion != "1.24.2" {
+		t.Fatalf("unexpected installed toolchain status: %+v", tc)
+	}
+	if !strings.HasPrefix(tc.BinaryPath, filepath.Join(miseDir, "shims")) {
+		t.Fatalf("expected shim under %s, got %q", miseDir, tc.BinaryPath)
+	}
+
+	// Full report reflects mise_available and managed Go toolchain.
+	report, err := svc.ListAgentRuntimes(ctx, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.MiseAvailable || report.MiseDir != miseDir || len(report.Toolchains) == 0 {
+		t.Fatalf("unexpected mise report fields: avail=%v dir=%q len=%d", report.MiseAvailable, report.MiseDir, len(report.Toolchains))
+	}
+	foundGo := false
+	for _, item := range report.Toolchains {
+		if item.ID == "go" && item.Installed && item.InstallSource == "managed" && item.InstalledVersion == "1.24.2" {
+			foundGo = true
+		}
+	}
+	if !foundGo {
+		t.Fatalf("expected managed Go toolchain in report, got %+v", report.Toolchains)
+	}
+
+	// Uninstall cleans up managed shim and records audit event.
+	unTC, err := svc.UninstallLanguageToolchain(ctx, admin, "go")
+	if err != nil {
+		t.Fatalf("UninstallLanguageToolchain(go): %v", err)
+	}
+	if unTC.InstallSource == "managed" {
+		t.Fatalf("expected managed go shim to be removed, got %+v", unTC)
+	}
+
+	audits, err := svc.Store().ListAuditEvents(ctx, "", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawInstall, sawUninstall bool
+	for _, a := range audits {
+		if a.Action == "toolchain_install" && a.Result == "allowed" {
+			sawInstall = true
+		}
+		if a.Action == "toolchain_uninstall" && a.Result == "allowed" {
+			sawUninstall = true
+		}
+	}
+	if !sawInstall || !sawUninstall {
+		t.Fatalf("expected toolchain install & uninstall audit events, got %+v", audits)
+	}
+}
+
+func TestLanguageToolchainConcurrentInstallConflict(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	svc := newTestService(t)
+	svc.SetMiseDir(filepath.Join(t.TempDir(), "mise"))
+	svc.SetMiseCommand(writeFakeMise(t, "0.25"))
+
+	admin, err := svc.RegisterUser(ctx, "admin", "Admin", "", "admin-pass-123", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	wins := 0
+	conflicts := 0
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := svc.InstallLanguageToolchain(ctx, admin, "python", "")
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				wins++
+			} else if errors.Is(err, store.ErrConflict) {
+				conflicts++
+			}
+		}()
+	}
+	wg.Wait()
+
+	if wins != 1 || conflicts != 2 {
+		t.Fatalf("expected 1 winner and 2 conflicts for concurrent toolchain install, got wins=%d conflicts=%d", wins, conflicts)
+	}
+}

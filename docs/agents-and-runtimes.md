@@ -40,6 +40,18 @@ Admins manage runtimes from **Step 2 of First-Run Setup** or anytime via **Runti
 
 ---
 
+## 2b. Persistent Language & Build Toolchains (`mise`)
+
+Cloned repositories need their language SDKs (Go, Python, Rust, Bun, Java, etc.) on `PATH` so both coding agents and Cadence's Pre-QA / Merge test gates can build and run tests.
+
+- **Pre-installed in the official Docker image:** `node` 22, `git`, `build-essential` (`gcc`/`make`, required for `go test -race` and CGo), and **`mise`** (a lightweight polyglot toolchain manager).
+- **One-click UI installs into `/data/mise`:** Open **Step 2 of First-Run Setup** or **Runtimes** in the top bar and click **Install** next to any allowlisted toolchain (`Go`, `Python`, `uv`, `Rust`, `Bun`, `Java`, `Node.js`), optionally pinning a version (e.g. `1.24.2`, `3.12`, `temurin-21`).
+- **Survives container redeploys:** Installed SDKs live in `/data/mise` (with shims in `/data/mise/shims` prepended to `PATH`), and language build caches live on `/data` (`GOPATH=/data/go`, `GOCACHE=/data/cache/go-build`, `GOMODCACHE=/data/cache/go-mod`, `CARGO_HOME=/data/cache/cargo`, `UV_CACHE_DIR=/data/cache/uv`, `npm_config_cache=/data/cache/npm`).
+- **Optional build-time baking:** Pass `--build-arg INSTALL_TOOLCHAINS="go@latest python@latest"` to `docker build` to bake SDKs into `/opt/cadence/mise` (symlinked into `/usr/local/bin`) so they remain available even when `/data` is mounted as a fresh empty volume.
+- **Security:** Only the hardcoded allowlist and strictly validated version strings (`latest`, `lts`, semver, or `temurin-21`) are accepted; installs run without a shell using `Setpgid` cleanup, per-toolchain locking (`409 Conflict`), and `audit_events` logging.
+
+---
+
 ## 3. Provider API Keys: Env Vars vs. Encrypted Vault
 
 Cadence supports two ways to supply `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, and `OPENAI_API_KEY`:

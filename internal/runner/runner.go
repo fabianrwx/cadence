@@ -36,6 +36,7 @@ type RunRequest struct {
 	ResumeID      string
 	MCPConfigPath string
 	ToolsBinDir   string
+	ExtraBinDirs  []string
 	ExtraEnv      []string
 	Timeout       time.Duration
 }
@@ -87,6 +88,7 @@ func ScrubbedEnv(extra ...string) []string {
 	allowedPrefixes := []string{
 		"PATH=", "HOME=", "USER=", "SHELL=", "LANG=", "LC_", "TMPDIR=", "XDG_",
 		"GOPATH=", "GOCACHE=", "GOMODCACHE=", "GOROOT=",
+		"MISE_", "CARGO_", "RUSTUP_", "UV_", "NPM_CONFIG_", "npm_config_", "NODE_",
 		"ANTHROPIC_", "CLAUDE_", "GEMINI_", "GOOGLE_", "AGY_", "OPENAI_", "CODEX_",
 		"HTTPS_PROXY=", "HTTP_PROXY=", "NO_PROXY=", "SSL_CERT_",
 	}
@@ -523,18 +525,31 @@ func (r *LocalExecRunner) Start(ctx context.Context, req RunRequest) (RunHandle,
 	}
 
 	extraEnv := append([]string(nil), req.ExtraEnv...)
+	var binDirs []string
 	if strings.TrimSpace(req.ToolsBinDir) != "" {
+		binDirs = append(binDirs, strings.TrimSpace(req.ToolsBinDir))
+	}
+	for _, d := range req.ExtraBinDirs {
+		if trimmed := strings.TrimSpace(d); trimmed != "" {
+			binDirs = append(binDirs, trimmed)
+		}
+	}
+	if len(binDirs) > 0 {
 		if !filepath.IsAbs(bin) && !strings.ContainsRune(bin, os.PathSeparator) {
-			candidate := filepath.Join(req.ToolsBinDir, bin)
-			if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
-				bin = candidate
+			for _, dir := range binDirs {
+				candidate := filepath.Join(dir, bin)
+				if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+					bin = candidate
+					break
+				}
 			}
 		}
+		pathPrefix := strings.Join(binDirs, string(os.PathListSeparator))
 		curPath := os.Getenv("PATH")
 		if curPath != "" {
-			extraEnv = append(extraEnv, "PATH="+req.ToolsBinDir+string(os.PathListSeparator)+curPath)
+			extraEnv = append(extraEnv, "PATH="+pathPrefix+string(os.PathListSeparator)+curPath)
 		} else {
-			extraEnv = append(extraEnv, "PATH="+req.ToolsBinDir)
+			extraEnv = append(extraEnv, "PATH="+pathPrefix)
 		}
 	}
 

@@ -118,8 +118,8 @@ func detectTestCommand(dir string) string {
 // testRunnerEnv passes toolchain vars without leaking Cadence daemon secrets.
 func testRunnerEnv() []string {
 	allowed := []string{
-		"PATH=", "HOME=", "USER=", "TMPDIR=", "GOPATH=", "GOCACHE=", "GOMODCACHE=",
-		"CARGO_HOME=", "RUSTUP_HOME=", "NPM_CONFIG_", "NODE_", "LANG=", "LC_",
+		"PATH=", "HOME=", "USER=", "TMPDIR=", "GOPATH=", "GOCACHE=", "GOMODCACHE=", "GOROOT=",
+		"MISE_", "CARGO_", "RUSTUP_", "UV_", "NPM_CONFIG_", "npm_config_", "NODE_", "LANG=", "LC_",
 	}
 	env := []string{"CI=1", "GIT_TERMINAL_PROMPT=0"}
 	for _, kv := range os.Environ() {

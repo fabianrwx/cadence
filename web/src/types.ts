@@ -72,10 +72,26 @@ export interface ProviderKeyStatus {
   updated_at?: string
 }
 
+export interface LanguageToolchainStatus {
+  id: string
+  name: string
+  description: string
+  binary: string
+  mise_tool: string
+  default_version: string
+  installed: boolean
+  install_source?: 'managed' | 'path' | ''
+  installed_version?: string
+  binary_path?: string
+}
+
 export interface AgentRuntimesReport {
   tools_dir: string
   npm_available: boolean
+  mise_dir: string
+  mise_available: boolean
   runtimes: AgentRuntimeStatus[]
+  toolchains: LanguageToolchainStatus[]
   provider_keys: ProviderKeyStatus[]
 }
 

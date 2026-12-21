@@ -43,7 +43,9 @@ type Service struct {
 	encKey           []byte
 	reposDir         string
 	toolsDir         string
+	miseDir          string
 	npmCommand       string
+	miseCommand      string
 	githubBaseURL    string
 	managedReposOnly bool
 

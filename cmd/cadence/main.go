@@ -125,6 +125,47 @@ func defaultTrustProxy() bool {
 	}
 }
 
+// configureManagedToolchainEnv ensures mise shims and managed CLI bin dirs are
+// on the daemon PATH (and MISE_* env vars default into <data-dir>/mise) so both
+// Pre-QA/merge test gates and agent subprocesses see toolchains installed at
+// runtime without a restart.
+func configureManagedToolchainEnv(dataDir, toolsDir, miseDir string) {
+	setIfUnset := func(k, v string) {
+		if strings.TrimSpace(os.Getenv(k)) == "" && v != "" {
+			_ = os.Setenv(k, v)
+		}
+	}
+	setIfUnset("MISE_DATA_DIR", miseDir)
+	setIfUnset("MISE_CONFIG_DIR", filepath.Join(miseDir, "config"))
+	setIfUnset("MISE_STATE_DIR", filepath.Join(miseDir, "state"))
+	setIfUnset("MISE_CACHE_DIR", filepath.Join(dataDir, "cache", "mise"))
+	setIfUnset("MISE_YES", "1")
+
+	prependDirs := []string{
+		filepath.Join(miseDir, "shims"),
+		filepath.Join(toolsDir, "node_modules", ".bin"),
+	}
+	cur := os.Getenv("PATH")
+	existing := make(map[string]bool)
+	for _, p := range filepath.SplitList(cur) {
+		existing[p] = true
+	}
+	var toAdd []string
+	for _, d := range prependDirs {
+		if d != "" && !existing[d] {
+			toAdd = append(toAdd, d)
+		}
+	}
+	if len(toAdd) > 0 {
+		sep := string(os.PathListSeparator)
+		if cur != "" {
+			_ = os.Setenv("PATH", strings.Join(toAdd, sep)+sep+cur)
+		} else {
+			_ = os.Setenv("PATH", strings.Join(toAdd, sep))
+		}
+	}
+}
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", defaultAddr(), "HTTP listen address (or CADENCE_ADDR / PORT env var)")
@@ -156,9 +197,12 @@ func runServe(args []string) error {
 
 	bus := events.NewBus()
 	toolsDir := filepath.Join(*dataDir, "tools")
+	miseDir := filepath.Join(*dataDir, "mise")
+	configureManagedToolchainEnv(*dataDir, toolsDir, miseDir)
 	svc := service.New(st, bus, encKey)
 	svc.SetReposDir(filepath.Join(*dataDir, "repos"))
 	svc.SetToolsDir(toolsDir)
+	svc.SetMiseDir(miseDir)
 	svc.SetManagedReposOnly(*authMode == "team")
 	if ghAPI := strings.TrimSpace(os.Getenv("CADENCE_GITHUB_API_URL")); ghAPI != "" {
 		svc.SetGitHubBaseURL(ghAPI)
@@ -235,6 +279,7 @@ func runServe(args []string) error {
 	runMgr := runner.NewManager(st, bus, nil)
 	runMgr.SetBroker(credBroker)
 	runMgr.SetToolsDir(toolsDir)
+	runMgr.SetMiseDir(miseDir)
 	runMgr.SetEncryptionKey(encKey)
 	defer runMgr.CancelAll()
 

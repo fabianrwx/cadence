@@ -414,8 +414,25 @@ func TestAdversarial_TeamInitialSetupTokenAndInviteLifecycle(t *testing.T) {
 	rtReq.AddCookie(adminCookies[0])
 	rtRec := httptest.NewRecorder()
 	srv.ServeHTTP(rtRec, rtReq)
-	if rtRec.Code != http.StatusOK || !strings.Contains(rtRec.Body.String(), `"claude"`) {
+	if rtRec.Code != http.StatusOK || !strings.Contains(rtRec.Body.String(), `"claude"`) || !strings.Contains(rtRec.Body.String(), `"toolchains"`) {
 		t.Fatalf("GET /api/system/agent-runtimes failed: %d %s", rtRec.Code, rtRec.Body.String())
+	}
+
+	// Toolchain install RBAC & validation checks.
+	memberTC := httptest.NewRequest(http.MethodPost, "/api/system/toolchains/go/install", strings.NewReader(`{}`))
+	memberTC.AddCookie(memberCookies[0])
+	memberTCRec := httptest.NewRecorder()
+	srv.ServeHTTP(memberTCRec, memberTC)
+	if memberTCRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for member toolchain install, got %d", memberTCRec.Code)
+	}
+
+	badTC := httptest.NewRequest(http.MethodPost, "/api/system/toolchains/go/install", strings.NewReader(`{"version":"1.24;id"}`))
+	badTC.AddCookie(adminCookies[0])
+	badTCRec := httptest.NewRecorder()
+	srv.ServeHTTP(badTCRec, badTC)
+	if badTCRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid toolchain version, got %d %s", badTCRec.Code, badTCRec.Body.String())
 	}
 
 	memberRT := httptest.NewRequest(http.MethodGet, "/api/system/agent-runtimes", nil)

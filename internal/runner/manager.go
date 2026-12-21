@@ -53,6 +53,7 @@ type Manager struct {
 	runner   Runner
 	broker   *broker.Broker
 	toolsDir string
+	miseDir  string
 	encKey   []byte
 
 	mu        sync.Mutex
@@ -90,6 +91,15 @@ func (m *Manager) SetBroker(b *broker.Broker) {
 func (m *Manager) SetToolsDir(dir string) {
 	m.mu.Lock()
 	m.toolsDir = strings.TrimSpace(dir)
+	m.mu.Unlock()
+}
+
+// SetMiseDir configures the persistent mise directory (<data-dir>/mise) whose
+// shims directory is prepended to agent subprocess PATHs so installed language
+// toolchains (go, python, rust, bun, java, etc.) are immediately usable.
+func (m *Manager) SetMiseDir(dir string) {
+	m.mu.Lock()
+	m.miseDir = strings.TrimSpace(dir)
 	m.mu.Unlock()
 }
 
@@ -346,6 +356,7 @@ func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRu
 
 	m.mu.Lock()
 	toolsDir := m.toolsDir
+	miseDir := m.miseDir
 	encKey := m.encKey
 	m.mu.Unlock()
 
@@ -368,6 +379,25 @@ func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRu
 	if toolsDir != "" {
 		toolsBinDir = filepath.Join(toolsDir, "node_modules", ".bin")
 	}
+	var extraBinDirs []string
+	if miseDir != "" {
+		extraBinDirs = append(extraBinDirs, filepath.Join(miseDir, "shims"))
+		if strings.TrimSpace(os.Getenv("MISE_DATA_DIR")) == "" {
+			extraEnv = append(extraEnv, "MISE_DATA_DIR="+miseDir)
+		}
+		if strings.TrimSpace(os.Getenv("MISE_CONFIG_DIR")) == "" {
+			extraEnv = append(extraEnv, "MISE_CONFIG_DIR="+filepath.Join(miseDir, "config"))
+		}
+		if strings.TrimSpace(os.Getenv("MISE_STATE_DIR")) == "" {
+			extraEnv = append(extraEnv, "MISE_STATE_DIR="+filepath.Join(miseDir, "state"))
+		}
+		if strings.TrimSpace(os.Getenv("MISE_CACHE_DIR")) == "" {
+			extraEnv = append(extraEnv, "MISE_CACHE_DIR="+filepath.Join(filepath.Dir(miseDir), "cache", "mise"))
+		}
+		if strings.TrimSpace(os.Getenv("MISE_YES")) == "" {
+			extraEnv = append(extraEnv, "MISE_YES=1")
+		}
+	}
 
 	handle, err := m.runner.Start(context.Background(), RunRequest{
 		RunID:         runID,
@@ -385,6 +415,7 @@ func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRu
 		ResumeID:      resumeID,
 		MCPConfigPath: mcpCfg,
 		ToolsBinDir:   toolsBinDir,
+		ExtraBinDirs:  extraBinDirs,
 		ExtraEnv:      extraEnv,
 		Timeout:       m.timeout,
 	})

@@ -6,6 +6,7 @@ services:
     #   context: .
     #   args:
     #     INSTALL_CLIS: ""
+    #     INSTALL_TOOLCHAINS: ""
     restart: unless-stopped
     ports:
       - "${PORT:-8080}:${PORT:-8080}"
