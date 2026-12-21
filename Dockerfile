@@ -62,8 +62,11 @@ RUN apt-get update \
     && chown -R cadence:cadence /data
 
 COPY --from=go-builder /out/cadence /usr/local/bin/cadence
+COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-USER cadence
+# Entrypoint fixes fresh /data volume ownership if booted as root, then drops
+# privileges to non-root user cadence (10001:10001) via setpriv before exec'ing
+# Cadence. Also runs directly when started as --user 10001:10001 (runAsNonRoot).
 ENV CADENCE_DATA_DIR=/data
 ENV CADENCE_AUTH_MODE=team
 ENV CADENCE_COOKIE_SECURE=true
@@ -88,5 +91,5 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -sf http://127.0.0.1:${PORT:-8080}/api/healthz || exit 1
 
-ENTRYPOINT ["/usr/local/bin/cadence"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["serve"]

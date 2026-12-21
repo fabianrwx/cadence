@@ -1,6 +1,9 @@
 package secret
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -51,5 +54,35 @@ func TestEncryptDecryptRotateAndKeyMismatch(t *testing.T) {
 	pt2, err := Decrypt(rotated, k2)
 	if err != nil || pt2 != "ghp_supersecret" {
 		t.Fatalf("Decrypt after rotate got %q, err=%v", pt2, err)
+	}
+}
+
+func TestDecodeKeyFormats(t *testing.T) {
+	t.Parallel()
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = byte(255 - i) // guarantees '+' and '/' in standard base64
+	}
+	cases := map[string]string{
+		"raw_url": base64.RawURLEncoding.EncodeToString(raw),
+		"pad_url": base64.URLEncoding.EncodeToString(raw),
+		"std_pad": base64.StdEncoding.EncodeToString(raw),
+		"std_raw": base64.RawStdEncoding.EncodeToString(raw),
+		"hex_64":  hex.EncodeToString(raw),
+	}
+	for name, enc := range cases {
+		got, err := DecodeKey("  " + enc + "\n")
+		if err != nil {
+			t.Fatalf("%s: DecodeKey failed: %v", name, err)
+		}
+		if !bytes.Equal(got, raw) {
+			t.Fatalf("%s: decoded key mismatch", name)
+		}
+	}
+	if _, err := DecodeKey("not-a-valid-key"); err == nil {
+		t.Fatal("expected error for invalid key")
+	}
+	if _, err := DecodeKey(base64.StdEncoding.EncodeToString(raw[:16])); err == nil {
+		t.Fatal("expected error for 16-byte key")
 	}
 }

@@ -53,16 +53,36 @@ func EncodeKey(key []byte) string {
 	return base64.RawURLEncoding.EncodeToString(key)
 }
 
-// DecodeKey parses a base64url-encoded 32-byte key.
+// DecodeKey parses a 32-byte key encoded as raw/padded base64url, standard
+// base64 (e.g. `openssl rand -base64 32`), or 64-character hex (`openssl rand -hex 32`).
 func DecodeKey(encoded string) ([]byte, error) {
-	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(encoded))
-	if err != nil {
-		return nil, fmt.Errorf("secret: decode key: %w", err)
+	s := strings.TrimSpace(encoded)
+	if s == "" {
+		return nil, ErrNoKey
 	}
-	if len(raw) != 32 {
-		return nil, fmt.Errorf("secret: key must be 32 bytes, got %d", len(raw))
+	if len(s) == 64 {
+		if raw, err := hex.DecodeString(s); err == nil && len(raw) == 32 {
+			return raw, nil
+		}
 	}
-	return raw, nil
+	encodings := []*base64.Encoding{
+		base64.RawURLEncoding,
+		base64.URLEncoding,
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+	}
+	var lastErr error
+	for _, enc := range encodings {
+		raw, err := enc.DecodeString(s)
+		if err == nil {
+			if len(raw) != 32 {
+				return nil, fmt.Errorf("secret: key must be 32 bytes, got %d", len(raw))
+			}
+			return raw, nil
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("secret: decode key: %w", lastErr)
 }
 
 // KeyID returns a non-secret 8-hex-char fingerprint of key (safe to log).
