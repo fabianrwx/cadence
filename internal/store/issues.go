@@ -18,6 +18,7 @@ const issueSelectCols = `
 	COALESCE(i.reporter_user_id, ''), i.branch_name, i.worktree_path, i.shape_key,
 	i.review_rounds, i.heal_attempts, i.needs_human, i.human_reason,
 	i.budget_usd, i.cost_usd, i.tokens_in, i.tokens_out,
+	i.github_issue_number, i.github_issue_url,
 	COALESCE(i.created_by_user_id, ''), i.created_at, i.updated_at, i.completed_at`
 
 func scanIssue(row interface{ Scan(...any) error }) (Issue, error) {
@@ -33,6 +34,7 @@ func scanIssue(row interface{ Scan(...any) error }) (Issue, error) {
 		&iss.ReporterUserID, &iss.BranchName, &iss.WorktreePath, &iss.ShapeKey,
 		&iss.ReviewRounds, &iss.HealAttempts, &needsHumanInt, &iss.HumanReason,
 		&iss.BudgetUSD, &iss.CostUSD, &iss.TokensIn, &iss.TokensOut,
+		&iss.GitHubIssueNumber, &iss.GitHubIssueURL,
 		&iss.CreatedByUserID, &iss.CreatedAt, &iss.UpdatedAt, &iss.CompletedAt,
 	)
 	if err != nil {
@@ -120,8 +122,9 @@ func (s *Store) CreateIssue(ctx context.Context, iss Issue) (Issue, error) {
 			assigned_by, reporter_user_id, branch_name, worktree_path, shape_key,
 			review_rounds, heal_attempts, needs_human, human_reason,
 			budget_usd, cost_usd, tokens_in, tokens_out,
+			github_issue_number, github_issue_url,
 			created_by_user_id, created_at, updated_at, completed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		iss.ID, iss.ProjectID, nullStr(iss.EpicID), nullStr(iss.ParentIssueID), iss.Number,
 		string(iss.IssueType), iss.Title, iss.Description, marshalAC(iss.AcceptanceCriteria),
 		iss.Rank, string(iss.Discipline), iss.StoryPoints, string(iss.Priority), marshalStringSlice(iss.Labels),
@@ -130,6 +133,7 @@ func (s *Store) CreateIssue(ctx context.Context, iss Issue) (Issue, error) {
 		nullStr(iss.ReporterUserID), iss.BranchName, iss.WorktreePath, iss.ShapeKey,
 		iss.ReviewRounds, iss.HealAttempts, boolToInt(iss.NeedsHuman), iss.HumanReason,
 		iss.BudgetUSD, iss.CostUSD, iss.TokensIn, iss.TokensOut,
+		iss.GitHubIssueNumber, iss.GitHubIssueURL,
 		nullStr(iss.CreatedByUserID), iss.CreatedAt, iss.UpdatedAt, iss.CompletedAt,
 	)
 	if err != nil {
@@ -387,4 +391,34 @@ func (s *Store) ListHistory(ctx context.Context, issueID string) ([]IssueHistory
 		out = append(out, h)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) GetIssueByGitHubNumber(ctx context.Context, projectID string, ghNumber int) (Issue, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT `+issueSelectCols+`
+		FROM issues i
+		JOIN projects p ON p.id = i.project_id
+		WHERE i.project_id = ? AND i.github_issue_number = ?`,
+		projectID, ghNumber,
+	)
+	iss, err := scanIssue(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Issue{}, ErrNotFound
+	}
+	return iss, err
+}
+
+// MarkGitHubFeedbackProcessed atomically records an external GitHub PR review
+// or inline comment ID using INSERT OR IGNORE, returning true only on first sight.
+func (s *Store) MarkGitHubFeedbackProcessed(ctx context.Context, projectID, externalID, kind, issueID string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO github_synced_feedback (project_id, external_id, kind, issue_id, created_at)
+		VALUES (?, ?, ?, ?, ?)`,
+		projectID, externalID, kind, nullStr(issueID), nowUTC(),
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }

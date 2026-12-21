@@ -428,6 +428,18 @@ function IssueCardContent({ issue, epic, agent }: { issue: Issue; epic?: Epic; a
           <span className="text-[11px] font-semibold text-[var(--text-muted)] tracking-tight whitespace-nowrap shrink-0">
             {issue.key}
           </span>
+          {issue.github_issue_number ? (
+            <a
+              href={issue.github_issue_url || '#'}
+              target="_blank"
+              rel="noreferrer"
+              onClick={(e) => e.stopPropagation()}
+              title={`Linked GitHub Issue #${issue.github_issue_number}`}
+              className="px-1.5 py-0.2 rounded bg-slate-200/80 dark:bg-slate-800 text-[10px] font-mono font-bold text-[var(--text-secondary)] hover:text-[var(--brand)] whitespace-nowrap shrink-0"
+            >
+              GH #{issue.github_issue_number}
+            </a>
+          ) : null}
           {totalAC > 0 && (
             <span className="text-[10px] text-[var(--text-muted)] whitespace-nowrap shrink-0">
               {doneAC}/{totalAC}

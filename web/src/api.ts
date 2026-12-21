@@ -20,6 +20,7 @@ import type {
   Project,
   ProjectDAG,
   ProviderKeyStatus,
+  SyncGitHubResult,
   SyncResult,
   User,
   UserInvite,
@@ -133,6 +134,13 @@ export const api = {
     request<Project>(`/api/projects/${key}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   syncProjectRepo: (key: string) =>
     request<SyncResult>(`/api/projects/${key}/repo/sync`, { method: 'POST' }),
+  syncProjectGitHub: (key: string) =>
+    request<SyncGitHubResult>(`/api/projects/${key}/github/sync`, { method: 'POST' }),
+  testProjectWebhook: (key: string) =>
+    request<{ ok: boolean; status_code: number; format: string; delivery_id: string }>(
+      `/api/projects/${key}/webhook/test`,
+      { method: 'POST' },
+    ),
   deleteProject: (key: string) =>
     request<{ deleted: boolean }>(`/api/projects/${key}`, { method: 'DELETE' }),
 
@@ -221,6 +229,10 @@ export const api = {
     request<{ ok: boolean }>(`/api/projects/${key}/epics/${epicId}/finalize`, { method: 'POST' }),
   decomposeEpic: (key: string, epicId: string) =>
     request<{ status: string; agent: string }>(`/api/projects/${key}/epics/${epicId}/decompose`, {
+      method: 'POST',
+    }),
+  refineIssueSpec: (key: string, issueKey: string) =>
+    request<{ status: string; agent: string }>(`/api/projects/${key}/issues/${issueKey}/refine`, {
       method: 'POST',
     }),
 

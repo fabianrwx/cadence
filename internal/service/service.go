@@ -21,6 +21,7 @@ import (
 	"github.com/fabianrwx/cadence/internal/domain"
 	"github.com/fabianrwx/cadence/internal/events"
 	"github.com/fabianrwx/cadence/internal/hostallow"
+	"github.com/fabianrwx/cadence/internal/notify"
 	"github.com/fabianrwx/cadence/internal/secret"
 	"github.com/fabianrwx/cadence/internal/store"
 	"github.com/fabianrwx/cadence/internal/vcs"
@@ -43,6 +44,7 @@ type Service struct {
 	reposDir         string
 	toolsDir         string
 	npmCommand       string
+	githubBaseURL    string
 	managedReposOnly bool
 
 	setupMu        sync.Mutex
@@ -898,6 +900,104 @@ func (s *Service) SyncProjectRepo(ctx context.Context, keyOrID, actorID string) 
 	return res, nil
 }
 
+// TestProjectWebhook delivers a signed test_ping notification to the project's
+// configured Slack, Discord, or custom webhook endpoint.
+func (s *Service) TestProjectWebhook(ctx context.Context, keyOrID, actorID string) (notify.DeliveryResult, error) {
+	proj, err := s.store.GetProjectByKeyOrID(ctx, keyOrID)
+	if err != nil {
+		return notify.DeliveryResult{}, err
+	}
+	if strings.TrimSpace(proj.WebhookURL) == "" {
+		return notify.DeliveryResult{}, fmt.Errorf("%w: no webhook_url configured for project %s", ErrValidation, proj.Key)
+	}
+	var signingSecret string
+	if proj.WebhookSecretEncrypted != "" && len(s.encKey) == 32 {
+		pt, decErr := secret.Decrypt(proj.WebhookSecretEncrypted, s.encKey)
+		if decErr != nil {
+			return notify.DeliveryResult{}, fmt.Errorf("decrypt webhook secret: %w", decErr)
+		}
+		signingSecret = pt
+	}
+	res, err := notify.Deliver(ctx, proj.WebhookURL, signingSecret, notify.Message{
+		Event:      notify.EventTestPing,
+		ProjectKey: proj.Key,
+		EntityID:   proj.ID,
+		Title:      fmt.Sprintf("Cadence test notification for %s", proj.Key),
+		Summary:    fmt.Sprintf("Outbound notifications are connected cleanly (%s format).", notify.DetectFormat(proj.WebhookURL)),
+		Severity:   "info",
+		Timestamp:  time.Now().UTC().Format(time.RFC3339),
+	})
+	auditRes := "allowed"
+	auditReason := fmt.Sprintf("test_ping delivered (%s, HTTP %d)", res.Format, res.StatusCode)
+	if err != nil {
+		auditRes = "error"
+		auditReason = err.Error()
+	}
+	if auditErr := s.store.RecordAuditEvent(ctx, store.AuditEvent{
+		ID:        uuid.NewString(),
+		ProjectID: proj.ID,
+		ActorType: "user",
+		ActorID:   actorID,
+		Action:    "webhook_test",
+		Host:      hostallow.HostFromRepoURL(proj.WebhookURL),
+		Result:    auditRes,
+		Reason:    auditReason,
+	}); auditErr != nil {
+		return res, fmt.Errorf("record webhook test audit: %w", auditErr)
+	}
+	if err != nil {
+		return res, fmt.Errorf("%w: %v", ErrGitOperation, err)
+	}
+	return res, nil
+}
+
+// RefineIssueSpecFields safely updates only specification fields (description,
+// acceptance criteria, story points, discipline) without permitting status or
+// workflow bypasses. Called by MCP tool cadence_refine_issue.
+func (s *Service) RefineIssueSpecFields(ctx context.Context, projKeyOrID, issueKey, description string, acItems []string, storyPoints int, discipline domain.Discipline) (store.Issue, error) {
+	proj, err := s.store.GetProjectByKeyOrID(ctx, projKeyOrID)
+	if err != nil {
+		return store.Issue{}, err
+	}
+	iss, err := s.store.GetIssue(ctx, proj.ID, issueKey)
+	if err != nil {
+		return store.Issue{}, err
+	}
+	expected := iss.Status
+	if strings.TrimSpace(description) != "" {
+		iss.Description = strings.TrimSpace(description)
+	}
+	if len(acItems) > 0 {
+		nextAC := make([]store.AcceptanceCriterion, 0, len(acItems))
+		for _, text := range acItems {
+			text = strings.TrimSpace(text)
+			if text == "" {
+				continue
+			}
+			nextAC = append(nextAC, store.AcceptanceCriterion{
+				ID:   uuid.NewString()[:8],
+				Text: text,
+				Done: false,
+			})
+		}
+		if len(nextAC) > 0 {
+			iss.AcceptanceCriteria = nextAC
+		}
+	}
+	if storyPoints > 0 {
+		iss.StoryPoints = storyPoints
+	}
+	if discipline != "" && domain.ValidDiscipline(discipline) {
+		iss.Discipline = discipline
+	}
+	updated, err := s.store.UpdateIssue(ctx, iss, expected)
+	if err != nil {
+		return store.Issue{}, err
+	}
+	s.bus.Publish(events.Event{Type: "issue.updated", ProjectID: proj.ID, EntityID: updated.ID, Payload: updated})
+	return updated, nil
+}
+
 type UpdateProjectInput struct {
 	Name                  *string              `json:"name"`
 	Description           *string              `json:"description"`
@@ -915,6 +1015,11 @@ type UpdateProjectInput struct {
 	TestCommand           *string              `json:"test_command"`
 	PreviewCommand        *string              `json:"preview_command"`
 	PreQAGateEnabled      *bool                `json:"pre_qa_gate_enabled"`
+	GitHubSyncEnabled     *bool                `json:"github_sync_enabled"`
+	GitHubSyncLabel       *string              `json:"github_sync_label"`
+	WebhookURL            *string              `json:"webhook_url"`
+	WebhookSecret         *string              `json:"webhook_secret"`
+	WebhookEvents         *[]string            `json:"webhook_events"`
 	BudgetLimitUSD        *float64             `json:"budget_limit_usd"`
 	DefaultIssueBudgetUSD *float64             `json:"default_issue_budget_usd"`
 }
@@ -985,6 +1090,43 @@ func (s *Service) UpdateProject(ctx context.Context, keyOrID string, in UpdatePr
 	}
 	if in.PreQAGateEnabled != nil {
 		p.PreQAGateEnabled = *in.PreQAGateEnabled
+	}
+	if in.GitHubSyncEnabled != nil {
+		p.GitHubSyncEnabled = *in.GitHubSyncEnabled
+	}
+	if in.GitHubSyncLabel != nil {
+		p.GitHubSyncLabel = strings.TrimSpace(*in.GitHubSyncLabel)
+	}
+	if in.WebhookURL != nil {
+		raw := strings.TrimSpace(*in.WebhookURL)
+		if raw != "" {
+			if _, err := notify.ValidateWebhookURL(raw); err != nil {
+				return store.Project{}, fmt.Errorf("%w: %v", ErrValidation, err)
+			}
+		}
+		p.WebhookURL = raw
+	}
+	if in.WebhookSecret != nil {
+		trimmed := strings.TrimSpace(*in.WebhookSecret)
+		if trimmed == "" {
+			p.WebhookSecretEncrypted = ""
+		} else {
+			if len(s.encKey) != 32 {
+				return store.Project{}, fmt.Errorf("%w: credential encryption key not configured", ErrValidation)
+			}
+			enc, err := secret.Encrypt(trimmed, s.encKey)
+			if err != nil {
+				return store.Project{}, fmt.Errorf("encrypt webhook secret: %w", err)
+			}
+			p.WebhookSecretEncrypted = enc
+		}
+	}
+	if in.WebhookEvents != nil {
+		normEvs, err := notify.NormalizeEvents(*in.WebhookEvents)
+		if err != nil {
+			return store.Project{}, fmt.Errorf("%w: %v", ErrValidation, err)
+		}
+		p.WebhookEvents = normEvs
 	}
 	if in.BudgetLimitUSD != nil && *in.BudgetLimitUSD > 0 {
 		p.BudgetLimitUSD = *in.BudgetLimitUSD

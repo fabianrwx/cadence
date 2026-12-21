@@ -142,6 +142,8 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	apiMux.HandleFunc("GET /api/projects/{key}/worktrees", s.handleListWorktrees)
 	apiMux.HandleFunc("GET /api/projects/{key}/audit", s.handleListAudit)
 	apiMux.HandleFunc("POST /api/projects/{key}/repo/sync", s.handleSyncProjectRepo)
+	apiMux.HandleFunc("POST /api/projects/{key}/github/sync", s.handleSyncProjectGitHub)
+	apiMux.HandleFunc("POST /api/projects/{key}/webhook/test", s.handleTestProjectWebhook)
 
 	apiMux.HandleFunc("GET /api/projects/{key}/epics", s.handleListEpics)
 	apiMux.HandleFunc("POST /api/projects/{key}/epics", s.handleCreateEpic)
@@ -160,6 +162,7 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	apiMux.HandleFunc("GET /api/projects/{key}/issues/{issueKey}/comments", s.handleListComments)
 	apiMux.HandleFunc("POST /api/projects/{key}/issues/{issueKey}/comments", s.handleAddComment)
 	apiMux.HandleFunc("POST /api/projects/{key}/issues/{issueKey}/dispatch", s.handleDispatchIssue)
+	apiMux.HandleFunc("POST /api/projects/{key}/issues/{issueKey}/refine", s.handleRefineIssueSpec)
 	apiMux.HandleFunc("GET /api/projects/{key}/issues/{issueKey}/diff", s.handleGetIssueDiff)
 	apiMux.HandleFunc("GET /api/projects/{key}/issues/{issueKey}/preview", s.handleGetPreview)
 	apiMux.HandleFunc("POST /api/projects/{key}/issues/{issueKey}/preview/start", s.handleStartPreview)
@@ -671,7 +674,8 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sensitiveChange := in.RootDir != nil || in.TestCommand != nil || in.PreviewCommand != nil ||
-		in.RepoURL != nil || in.GitUsername != nil || in.GitToken != nil || in.AllowedHosts != nil
+		in.RepoURL != nil || in.GitUsername != nil || in.GitToken != nil || in.AllowedHosts != nil ||
+		in.WebhookURL != nil || in.WebhookSecret != nil || in.WebhookEvents != nil
 	if sensitiveChange && !s.requireAdminInTeamMode(w, r, "admin role required to modify repository, credential, or command settings") {
 		return
 	}
@@ -689,6 +693,35 @@ func (s *Server) handleSyncProjectRepo(w http.ResponseWriter, r *http.Request) {
 		actor = u.Username
 	}
 	res, err := s.svc.SyncProjectRepo(r.Context(), r.PathValue("key"), actor)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSyncProjectGitHub(w http.ResponseWriter, r *http.Request) {
+	actor := "local"
+	if u, ok := currentUser(r.Context()); ok && u.Username != "" {
+		actor = u.Username
+	}
+	res, err := s.svc.SyncProjectGitHub(r.Context(), r.PathValue("key"), actor)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleTestProjectWebhook(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdminInTeamMode(w, r, "admin role required to test project webhooks") {
+		return
+	}
+	actor := "local"
+	if u, ok := currentUser(r.Context()); ok && u.Username != "" {
+		actor = u.Username
+	}
+	res, err := s.svc.TestProjectWebhook(r.Context(), r.PathValue("key"), actor)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -1465,6 +1498,15 @@ func (s *Server) handleDispatchIssue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, runRec)
+}
+
+func (s *Server) handleRefineIssueSpec(w http.ResponseWriter, r *http.Request) {
+	agentName, err := s.orch.RefineIssueSpec(r.Context(), r.PathValue("key"), r.PathValue("issueKey"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "refining", "agent": agentName})
 }
 
 func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {

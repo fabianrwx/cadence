@@ -180,6 +180,19 @@ func (s *Server) callTool(ctx context.Context, proj store.Project, name string, 
 	case "cadence_add_dependency":
 		return encode(s.svc.AddIssueDependency(ctx, proj.Key, argStr("issue_key"), argStr("depends_on_key"), "blocks"))
 
+	case "cadence_refine_issue":
+		var acList []string
+		if rawAC, ok := args["acceptance_criteria"].([]any); ok {
+			for _, item := range rawAC {
+				if str, ok := item.(string); ok {
+					acList = append(acList, str)
+				}
+			}
+		}
+		return encode(s.svc.RefineIssueSpecFields(
+			ctx, proj.Key, argStr("issue_key"), argStr("description"), acList, argInt("story_points"), domain.Discipline(argStr("discipline")),
+		))
+
 	case "cadence_claim_issue":
 		return encode(s.svc.ClaimIssue(ctx, proj.Key, argStr("issue_key"), argStr("agent_handle")))
 
@@ -308,6 +321,13 @@ func toolCatalog() []toolDef {
 		{Name: "cadence_create_epic", Description: "Create a new Epic with an automated integration branch.", InputSchema: obj(map[string]any{"title": str("Epic title"), "description": str("Scope"), "color": str("Hex color")}, "title")},
 		{Name: "cadence_create_issue", Description: "Create a Story, Task, Bug, or Spike.", InputSchema: obj(map[string]any{"title": str("Summary"), "description": str("Details"), "epic_id": str("Optional epic UUID"), "issue_type": str("story|task|bug|spike"), "discipline": str("backend|frontend|devops|qa|security|data|docs|general"), "priority": str("highest|high|medium|low"), "story_points": num("Points"), "status": str("backlog|todo")}, "title")},
 		{Name: "cadence_add_dependency", Description: "Mark issue_key as blocked by depends_on_key (cycle-safe, same-project).", InputSchema: obj(map[string]any{"issue_key": str("Dependent issue key"), "depends_on_key": str("Prerequisite issue key")}, "issue_key", "depends_on_key")},
+		{Name: "cadence_refine_issue", Description: "Enrich an issue specification with concrete description, acceptance criteria, story points, and discipline (never mutates status).", InputSchema: obj(map[string]any{
+			"issue_key":           str("Issue key (e.g. CORE-12)"),
+			"description":         str("Detailed technical specification with target files and edge cases"),
+			"acceptance_criteria": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Verifiable acceptance criteria checklist"},
+			"story_points":        num("Fibonacci story point estimate (1, 2, 3, 5, 8)"),
+			"discipline":          str("backend|frontend|fullstack|devops|qa|security|data|docs|general"),
+		}, "issue_key")},
 		{Name: "cadence_claim_issue", Description: "Atomically claim a backlog/todo issue for an agent handle.", InputSchema: obj(map[string]any{"issue_key": str("Issue key"), "agent_handle": str("Agent handle")}, "issue_key", "agent_handle")},
 		{Name: "cadence_submit_for_review", Description: "Submit an in_progress issue for QA review (rejects empty branches).", InputSchema: obj(map[string]any{"issue_key": str("Issue key"), "agent_handle": str("Agent handle"), "summary": str("Implementation & test summary")}, "issue_key", "agent_handle")},
 		{Name: "cadence_submit_qa_verdict", Description: "Submit independent QA verdict (PASS queues merge; CHANGES_REQUESTED returns to dev or escalates).", InputSchema: obj(map[string]any{"issue_key": str("Issue key"), "reviewer_handle": str("Reviewer handle"), "verdict": str("PASS or CHANGES_REQUESTED"), "feedback": str("Verification notes")}, "issue_key", "reviewer_handle", "verdict")},

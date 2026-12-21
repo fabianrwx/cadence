@@ -49,6 +49,7 @@ All state lives inside `CADENCE_DATA_DIR` (defaults to `~/.config/cadence` local
 | `OPENAI_API_KEY` | *(optional)* | Passed to `codex` and `pi` agent runs. Takes precedence over vault key. |
 | `CADENCE_MCP_TOKEN` | *(unset)* | Default token read by `cadence mcp` stdio bridge when `--token` is omitted. |
 | `CADENCE_MCP_COMMAND` | *(resolved executable path)* | Optional override for the `cadence` command written into `.mcp.json` and local git credential helpers. |
+| `CADENCE_GITHUB_API_URL` | `https://api.github.com` | Optional override for GitHub Enterprise Server REST API endpoints during bidirectional issue & PR sync. |
 
 ---
 

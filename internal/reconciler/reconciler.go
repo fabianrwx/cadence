@@ -370,10 +370,16 @@ func (r *Reconciler) FinalizeEpic(ctx context.Context, proj store.Project, ep st
 	if isGitHub && rawToken != "" {
 		gh := github.NewClient(rawToken, r.githubBaseURL)
 		var body strings.Builder
+		var linkedGHNumbers []int
 		fmt.Fprintf(&body, "## %s: %s\n\n%s\n\n### Included Issues\n", ep.Key, ep.Title, ep.Description)
 		for _, iss := range issues {
 			if iss.EpicID == ep.ID && iss.Status != domain.StatusCanceled {
-				fmt.Fprintf(&body, "- [x] **%s** %s (`%s`)\n", iss.Key, iss.Title, shortSHA(iss.MergedSHA))
+				if iss.GitHubIssueNumber > 0 {
+					fmt.Fprintf(&body, "- [x] **%s** %s (`%s`) — Closes #%d\n", iss.Key, iss.Title, shortSHA(iss.MergedSHA), iss.GitHubIssueNumber)
+					linkedGHNumbers = append(linkedGHNumbers, iss.GitHubIssueNumber)
+				} else {
+					fmt.Fprintf(&body, "- [x] **%s** %s (`%s`)\n", iss.Key, iss.Title, shortSHA(iss.MergedSHA))
+				}
 			}
 		}
 		pr, err := gh.EnsurePullRequest(ctx, owner, repo, ep.IntegrationBranch, proj.DefaultBranch, fmt.Sprintf("%s: %s", ep.Key, ep.Title), body.String())
@@ -381,9 +387,18 @@ func (r *Reconciler) FinalizeEpic(ctx context.Context, proj store.Project, ep st
 			_ = r.store.UpdateEpicIntegration(ctx, proj.ID, ep.ID, "integrating", ep.PRNumber, ep.PRURL, ep.PRState, ep.FinalizedAt, err.Error())
 			return err
 		}
+		// Notify any linked GitHub issues that their consolidated PR is now open.
+		for _, ghNum := range linkedGHNumbers {
+			_ = gh.CreateIssueComment(ctx, owner, repo, ghNum, fmt.Sprintf("🚀 Cadence opened consolidated PR #%d (%s) for Epic **%s**.", pr.Number, pr.HTMLURL, ep.Key))
+		}
 		now := time.Now().UTC().Format(time.RFC3339Nano)
 		_ = r.store.UpdateEpicIntegration(ctx, proj.ID, ep.ID, "pr_open", pr.Number, pr.HTMLURL, pr.EffectiveState(), now, "")
-		r.bus.Publish(events.Event{Type: "epic.updated", ProjectID: proj.ID, EntityID: ep.ID})
+		ep.Status = "pr_open"
+		ep.PRNumber = pr.Number
+		ep.PRURL = pr.HTMLURL
+		ep.PRState = pr.EffectiveState()
+		ep.FinalizedAt = now
+		r.bus.Publish(events.Event{Type: "epic.updated", ProjectID: proj.ID, EntityID: ep.ID, Payload: ep})
 		return nil
 	}
 

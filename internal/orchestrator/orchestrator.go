@@ -666,6 +666,85 @@ func (o *Orchestrator) DecomposeEpic(ctx context.Context, projKeyOrID, epicID st
 	return lead.Name, nil
 }
 
+// RefineIssueSpec dispatches the project's Lead Architect read-only against the
+// repository to populate concrete Acceptance Criteria, target files, edge cases,
+// and story points via cadence_refine_issue before a developer starts coding.
+func (o *Orchestrator) RefineIssueSpec(ctx context.Context, projKeyOrID, issueKey string) (string, error) {
+	proj, err := o.store.GetProjectByKeyOrID(ctx, projKeyOrID)
+	if err != nil {
+		return "", err
+	}
+	iss, err := o.store.GetIssue(ctx, proj.ID, issueKey)
+	if err != nil {
+		return "", err
+	}
+	if o.runs.HasActiveIssueRun(iss.ID) {
+		return "", runner.ErrIssueBusy
+	}
+
+	agents, err := o.store.ListAgents(ctx, proj.ID)
+	if err != nil {
+		return "", err
+	}
+	var lead *store.Agent
+	for i := range agents {
+		if agents[i].Enabled && agents[i].Role == domain.RoleLead {
+			lead = &agents[i]
+			break
+		}
+	}
+	if lead == nil {
+		for i := range agents {
+			if agents[i].Enabled && agents[i].Role == domain.RoleDeveloper {
+				lead = &agents[i]
+				break
+			}
+		}
+	}
+	if lead == nil {
+		return "", errors.New("no enabled Lead Architect or Developer agent available to refine spec")
+	}
+
+	var b strings.Builder
+	if lead.SystemPrompt != "" {
+		b.WriteString(lead.SystemPrompt + "\n\n")
+	}
+	fmt.Fprintf(&b, "You are performing a READ-ONLY Repository-Aware Spec Refinement for %s — %s.\n\n", iss.Key, iss.Title)
+	if strings.TrimSpace(iss.Description) != "" {
+		b.WriteString("Current Rough Description:\n" + iss.Description + "\n\n")
+	}
+	if memories, err := o.store.ListEffectiveMemories(ctx, proj.ID, 6); err == nil && len(memories) > 0 {
+		b.WriteString("Relevant Engineering Lessons:\n")
+		for _, m := range memories {
+			fmt.Fprintf(&b, "- [%s/%s] %s\n", m.Scope, m.Category, m.Lesson)
+		}
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(&b,
+		"Instructions (DO NOT modify repository source files):\n"+
+			"1. Inspect the relevant packages, interfaces, and tests in this repository.\n"+
+			"2. Draft a crisp engineering specification naming exact files/symbols to touch, edge cases, and test strategy.\n"+
+			"3. Create 3-6 concrete, verifiable Acceptance Criteria.\n"+
+			"4. Call Cadence MCP tool `cadence_refine_issue` with issue_key=%q, description, acceptance_criteria, story_points, and discipline.\n"+
+			"5. Post a brief summary comment via `cadence_post_comment` explaining the refined scope.\n",
+		iss.Key,
+	)
+
+	workDir := strings.TrimSpace(proj.RootDir)
+	if _, err := o.runs.Dispatch(ctx, runner.DispatchInput{
+		ProjectKey:      proj.Key,
+		IssueKey:        iss.Key,
+		AgentID:         lead.ID,
+		Kind:            "plan",
+		Prompt:          b.String(),
+		BaseAPIURL:      o.baseAPIURL,
+		WorkDirOverride: workDir,
+	}); err != nil {
+		return "", err
+	}
+	return lead.Name, nil
+}
+
 func (o *Orchestrator) clearDecomposing(epicID string) {
 	o.mu.Lock()
 	delete(o.decomposing, epicID)

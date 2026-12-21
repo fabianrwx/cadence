@@ -100,6 +100,12 @@ export interface Project {
   test_command: string
   preview_command: string
   pre_qa_gate_enabled: boolean
+  github_sync_enabled: boolean
+  github_sync_label: string
+  github_last_synced_at: string
+  webhook_url: string
+  has_webhook_secret: boolean
+  webhook_events: string[]
   budget_limit_usd: number
   default_issue_budget_usd: number
   created_at: string
@@ -111,6 +117,15 @@ export interface SyncResult {
   head_sha: string
   fast_forwarded: boolean
   synced_at: string
+}
+
+export interface SyncGitHubResult {
+  imported_issues: number
+  skipped_existing: number
+  imported_reviews: number
+  woken_agents: number
+  synced_at: string
+  notes?: string[]
 }
 
 export interface Epic {
@@ -209,6 +224,8 @@ export interface Issue {
   cost_usd: number
   tokens_in: number
   tokens_out: number
+  github_issue_number?: number
+  github_issue_url?: string
   created_at: string
   updated_at: string
   completed_at?: string

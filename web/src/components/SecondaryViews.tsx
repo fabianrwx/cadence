@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
+  Bell,
   Bot,
   CheckCircle2,
   FolderGit2,
@@ -749,7 +750,7 @@ function AgentEditorModal({
 
 export function SettingsView({ project, onDeleted }: { project: Project; onDeleted?: () => void }) {
   const qc = useQueryClient()
-  const [tab, setTab] = useState<'general' | 'workflow' | 'git' | 'mcp' | 'audit'>('general')
+  const [tab, setTab] = useState<'general' | 'workflow' | 'git' | 'notifications' | 'mcp' | 'audit'>('general')
   const [confirmDeleteKey, setConfirmDeleteKey] = useState('')
   const deleteProjectMut = useMutation({
     mutationFn: () => api.deleteProject(project.key),
@@ -794,6 +795,15 @@ export function SettingsView({ project, onDeleted }: { project: Project; onDelet
   const [gitUser, setGitUser] = useState(project.git_username)
   const [gitToken, setGitToken] = useState('')
   const [allowedHosts, setAllowedHosts] = useState(project.allowed_hosts.join(', '))
+  const [ghSyncEnabled, setGhSyncEnabled] = useState(project.github_sync_enabled ?? false)
+  const [ghSyncLabel, setGhSyncLabel] = useState(project.github_sync_label || 'cadence')
+  const [webhookURL, setWebhookURL] = useState(project.webhook_url || '')
+  const [webhookSecret, setWebhookSecret] = useState('')
+  const [webhookEvents, setWebhookEvents] = useState<string[]>(
+    project.webhook_events?.length
+      ? project.webhook_events
+      : ['needs_human', 'merge_failed', 'epic_pr_opened', 'budget_alert'],
+  )
   const [savedMsg, setSavedMsg] = useState('')
   const [errMsg, setErrMsg] = useState('')
 
@@ -837,6 +847,45 @@ export function SettingsView({ project, onDeleted }: { project: Project; onDelet
     },
   })
 
+  const ghSyncMut = useMutation({
+    mutationFn: () => api.syncProjectGitHub(project.key),
+    onSuccess: (res) => {
+      setErrMsg('')
+      setSavedMsg(
+        `GitHub synced: imported ${res.imported_issues} issue(s), pulled ${res.imported_reviews} PR review(s), woke ${res.woken_agents} agent(s).`,
+      )
+      void qc.invalidateQueries({ queryKey: ['issues', project.key] })
+      void qc.invalidateQueries({ queryKey: ['projects'] })
+      void qc.invalidateQueries({ queryKey: ['audit', project.key] })
+      setTimeout(() => setSavedMsg(''), 5000)
+    },
+    onError: (err: Error) => {
+      setSavedMsg('')
+      setErrMsg(err.message)
+    },
+  })
+
+  const testWebhookMut = useMutation({
+    mutationFn: () => api.testProjectWebhook(project.key),
+    onSuccess: (res) => {
+      setErrMsg('')
+      setSavedMsg(`Test notification delivered (${res.format.toUpperCase()}, HTTP ${res.status_code}).`)
+      void qc.invalidateQueries({ queryKey: ['audit', project.key] })
+      setTimeout(() => setSavedMsg(''), 4500)
+    },
+    onError: (err: Error) => {
+      setSavedMsg('')
+      setErrMsg(err.message)
+    },
+  })
+
+  const detectWebhookFormat = (urlStr: string): string => {
+    const low = urlStr.toLowerCase()
+    if (low.includes('hooks.slack.com') || low.includes('hooks.slack-gov.com')) return 'Slack Block Kit'
+    if (low.includes('discord.com/api/webhooks/') || low.includes('discordapp.com/api/webhooks/')) return 'Discord Embed'
+    return 'Signed JSON'
+  }
+
   return (
     <div className="p-6 max-w-4xl space-y-5 overflow-y-auto h-full">
       <div>
@@ -850,6 +899,7 @@ export function SettingsView({ project, onDeleted }: { project: Project; onDelet
             ['general', 'General'],
             ['workflow', 'Workflow & Budgets'],
             ['git', 'Git & Credentials'],
+            ['notifications', 'Webhooks'],
             ['mcp', 'MCP & Agent API'],
             ['audit', 'Security Audit Log'],
           ] as const
@@ -1005,6 +1055,56 @@ export function SettingsView({ project, onDeleted }: { project: Project; onDelet
           <Field label="Allowed HTTPS Hosts (comma-separated, fail-closed)">
             <input value={allowedHosts} onChange={(e) => setAllowedHosts(e.target.value)} placeholder="https://github.com" className="w-full font-mono px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" />
           </Field>
+
+          {/* Bidirectional GitHub Issue & PR Review Sync */}
+          <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="font-bold text-[var(--text-primary)]">Bidirectional GitHub Issue &amp; PR Review Sync</div>
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  Imports labeled GitHub Issues onto the Cadence board, posts tracking &amp; PR links back to GitHub, and pulls PR review comments to automatically wake agents.
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={ghSyncMut.isPending || !project.repo_url || !project.has_git_credential}
+                onClick={() => ghSyncMut.mutate()}
+                className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] hover:border-[var(--brand)] hover:text-[var(--brand)] font-semibold disabled:opacity-40"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${ghSyncMut.isPending ? 'animate-spin' : ''}`} />
+                {ghSyncMut.isPending ? 'Syncing GitHub...' : 'Sync GitHub Now'}
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  id="proj-gh-sync-enabled"
+                  name="github_sync_enabled"
+                  type="checkbox"
+                  checked={ghSyncEnabled}
+                  onChange={(e) => setGhSyncEnabled(e.target.checked)}
+                  className="accent-[var(--brand)]"
+                />
+                <span className="font-medium text-[var(--text-primary)]">Auto-sync every 60 seconds</span>
+              </label>
+              <Field label="Import Issue Label Filter (blank = all open issues)" htmlFor="proj-gh-sync-label">
+                <input
+                  id="proj-gh-sync-label"
+                  name="github_sync_label"
+                  value={ghSyncLabel}
+                  onChange={(e) => setGhSyncLabel(e.target.value)}
+                  placeholder="cadence"
+                  className="w-full font-mono px-2.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
+                />
+              </Field>
+            </div>
+            {project.github_last_synced_at && (
+              <div className="text-[10px] text-[var(--text-muted)]">
+                Last GitHub sync: {new Date(project.github_last_synced_at).toLocaleString()}
+              </div>
+            )}
+          </div>
+
           {project.root_dir && (
             <div className="flex items-center justify-between gap-3 p-3 rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)]">
               <div className="min-w-0">
@@ -1034,12 +1134,126 @@ export function SettingsView({ project, onDeleted }: { project: Project; onDelet
                   .split(',')
                   .map((s) => s.trim())
                   .filter(Boolean),
+                github_sync_enabled: ghSyncEnabled,
+                github_sync_label: ghSyncLabel.trim(),
               })
             }
             className="px-4 py-2 rounded bg-[var(--brand)] text-white font-semibold hover:bg-[var(--brand-hover)]"
           >
             Save Git Security Settings
           </button>
+        </div>
+      )}
+
+      {tab === 'notifications' && (
+        <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] p-5 space-y-4 text-xs">
+          <div className="flex items-start gap-2.5 p-3 rounded bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+            <Bell className="w-4 h-4 text-[var(--brand)] shrink-0 mt-0.5" />
+            <div>
+              <div className="font-bold text-[var(--text-primary)]">Outbound Human-in-the-Loop Webhooks</div>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                Automatically formats payloads for <strong>Slack</strong>, <strong>Discord</strong>, or custom <strong>HMAC-SHA256 signed JSON</strong> endpoints (<code className="font-mono">X-Cadence-Signature-256</code>).
+              </p>
+            </div>
+          </div>
+
+          <Field label="Webhook URL (Slack, Discord, or HTTPS JSON endpoint)" htmlFor="proj-webhook-url">
+            <div className="flex items-center gap-2">
+              <input
+                id="proj-webhook-url"
+                name="webhook_url"
+                value={webhookURL}
+                onChange={(e) => setWebhookURL(e.target.value)}
+                placeholder="https://hooks.slack.com/services/..."
+                className="flex-1 font-mono px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
+              />
+              {webhookURL.trim() && (
+                <span className="shrink-0 px-2 py-1 rounded bg-[var(--brand-soft)] text-[var(--brand)] font-bold text-[10px] uppercase">
+                  {detectWebhookFormat(webhookURL)}
+                </span>
+              )}
+            </div>
+          </Field>
+
+          <Field
+            label={`HMAC-SHA256 Signing Secret (optional${project.has_webhook_secret ? ' · Secret stored' : ''})`}
+            htmlFor="proj-webhook-secret"
+          >
+            <input
+              id="proj-webhook-secret"
+              name="webhook_secret"
+              type="password"
+              autoComplete="off"
+              value={webhookSecret}
+              onChange={(e) => setWebhookSecret(e.target.value)}
+              placeholder={project.has_webhook_secret ? 'Leave blank to keep stored secret...' : 'Optional shared secret for X-Cadence-Signature-256'}
+              className="w-full font-mono px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
+            />
+          </Field>
+
+          <div className="space-y-2">
+            <div className="text-[11px] font-bold text-[var(--text-muted)]">Notify On High-Signal Events</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {(
+                [
+                  ['needs_human', 'Needs Human / Escalated', 'Issue flagged for human review or escalated'],
+                  ['merge_failed', 'Merge / Pre-QA Failed', 'Merge queue or Pre-QA deterministic check failed'],
+                  ['epic_pr_opened', 'Epic PR Opened', 'Consolidated GitHub Pull Request created'],
+                  ['budget_alert', 'Budget Cap Alert', 'Issue or project hit USD spend threshold'],
+                ] as const
+              ).map(([evId, label, desc]) => {
+                const checked = webhookEvents.includes(evId)
+                return (
+                  <label
+                    key={evId}
+                    className="flex items-start gap-2 p-2.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) => {
+                        setWebhookEvents((prev) =>
+                          e.target.checked ? [...prev, evId] : prev.filter((x) => x !== evId),
+                        )
+                      }}
+                      className="mt-0.5 accent-[var(--brand)]"
+                    />
+                    <div>
+                      <div className="font-semibold text-[var(--text-primary)]">{label}</div>
+                      <div className="text-[10px] text-[var(--text-muted)]">{desc}</div>
+                    </div>
+                  </label>
+                )
+              })}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              disabled={saveMut.isPending}
+              onClick={() => {
+                saveMut.mutate({
+                  webhook_url: webhookURL.trim(),
+                  ...(webhookSecret.trim() ? { webhook_secret: webhookSecret.trim() } : {}),
+                  webhook_events: webhookEvents,
+                })
+                setWebhookSecret('')
+              }}
+              className="px-4 py-2 rounded bg-[var(--brand)] text-white font-semibold hover:bg-[var(--brand-hover)] disabled:opacity-40"
+            >
+              Save Webhook Settings
+            </button>
+            <button
+              type="button"
+              disabled={testWebhookMut.isPending || !project.webhook_url}
+              onClick={() => testWebhookMut.mutate()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] hover:border-[var(--brand)] hover:text-[var(--brand)] font-semibold disabled:opacity-40"
+            >
+              <Bell className="w-3.5 h-3.5" />
+              {testWebhookMut.isPending ? 'Sending...' : 'Send Test Notification'}
+            </button>
+          </div>
         </div>
       )}
 

@@ -79,7 +79,7 @@ When creating a project with **Seed starter AI engineering team** enabled, Caden
 
 ## 5. Model Context Protocol (MCP) Server
 
-Cadence exposes **12 typed SDLC tools** pinned to one project via a bearer project API token.
+Cadence exposes **13 typed SDLC tools** pinned to one project via a bearer project API token.
 
 ### Connecting Agents via Streamable HTTP or Stdio Bridge
 1. Open **Project Settings → MCP & Agent API** and click **Rotate / Generate Project MCP Token**.
@@ -97,6 +97,7 @@ Cadence exposes **12 typed SDLC tools** pinned to one project via a bearer proje
 | `cadence_create_epic` | Create a new Epic with an automated integration branch. |
 | `cadence_create_issue` | Create a Story, Task, Bug, or Spike with discipline, priority, points, and epic link. |
 | `cadence_add_dependency` | Add a cycle-safe, same-project prerequisite dependency (`blocks`). |
+| `cadence_refine_issue` | Enrich an issue's description, verifiable acceptance criteria, story points, and discipline without mutating status (used by **Refine Spec**). |
 | `cadence_claim_issue` | Atomically claim a `backlog`/`todo` issue for an agent handle. |
 | `cadence_submit_for_review` | Transition an `in_progress` issue to `in_review` (rejects empty/uncommitted branches). |
 | `cadence_submit_qa_verdict` | Submit independent QA verdict (`PASS` queues merge; `CHANGES_REQUESTED` returns to dev or escalates after `max_rework_rounds`). |

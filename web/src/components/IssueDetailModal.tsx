@@ -13,6 +13,7 @@ import {
   Play,
   Plus,
   Send,
+  Sparkles,
   Square,
   Terminal,
   Trash2,
@@ -66,6 +67,7 @@ export function IssueDetailModal({
   const [linkTargetId, setLinkTargetId] = useState('')
   const [expandedRunId, setExpandedRunId] = useState<string>('')
   const [errorMsg, setErrorMsg] = useState('')
+  const [infoMsg, setInfoMsg] = useState('')
 
   const detailQuery = useQuery({
     queryKey: ['issue-detail', projectKey, issueKey],
@@ -91,6 +93,18 @@ export function IssueDetailModal({
       setTab('runs')
       setErrorMsg('')
       invalidate()
+    },
+    onError: (err: Error) => setErrorMsg(err.message),
+  })
+
+  const refineMut = useMutation({
+    mutationFn: () => api.refineIssueSpec(projectKey, issueKey),
+    onSuccess: (res) => {
+      setErrorMsg('')
+      setInfoMsg(`Dispatched ${res.agent} to refine spec with repository context.`)
+      setTab('runs')
+      invalidate()
+      setTimeout(() => setInfoMsg(''), 4500)
     },
     onError: (err: Error) => setErrorMsg(err.message),
   })
@@ -217,6 +231,16 @@ export function IssueDetailModal({
           <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
             <IssueTypeIcon type={issue.issue_type} />
             <span className="font-mono font-bold text-[var(--text-secondary)]">{issue.key}</span>
+            {issue.github_issue_number ? (
+              <a
+                href={issue.github_issue_url || '#'}
+                target="_blank"
+                rel="noreferrer"
+                className="px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 font-mono text-[10px] font-bold text-[var(--text-secondary)] hover:text-[var(--brand)]"
+              >
+                GitHub #{issue.github_issue_number}
+              </a>
+            ) : null}
             {epic && (
               <>
                 <span>/</span>
@@ -245,15 +269,29 @@ export function IssueDetailModal({
                 Stop Run
               </button>
             ) : (
-              <button
-                onClick={() => dispatchMut.mutate()}
-                disabled={dispatchMut.isPending || !issue.assigned_agent_id}
-                title={issue.assigned_agent_id ? 'Launch assigned headless agent in worktree' : 'Assign an agent first'}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-semibold bg-[var(--brand)] text-white hover:bg-[var(--brand-hover)] disabled:opacity-40"
-              >
-                <Play className="w-3.5 h-3.5" />
-                Run Agent
-              </button>
+              <>
+                {(issue.status === 'backlog' || issue.status === 'todo') && (
+                  <button
+                    type="button"
+                    onClick={() => refineMut.mutate()}
+                    disabled={refineMut.isPending}
+                    title="Dispatch Lead Architect read-only against the repo to enrich description, acceptance criteria, and estimate"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-semibold border border-[var(--border-strong)] bg-[var(--bg-canvas)] hover:border-[var(--brand)] hover:text-[var(--brand)] disabled:opacity-40"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    {refineMut.isPending ? 'Refining...' : 'Refine Spec'}
+                  </button>
+                )}
+                <button
+                  onClick={() => dispatchMut.mutate()}
+                  disabled={dispatchMut.isPending || !issue.assigned_agent_id}
+                  title={issue.assigned_agent_id ? 'Launch assigned headless agent in worktree' : 'Assign an agent first'}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-semibold bg-[var(--brand)] text-white hover:bg-[var(--brand-hover)] disabled:opacity-40"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  Run Agent
+                </button>
+              </>
             )}
             {issue.needs_human && (
               <button
@@ -283,6 +321,11 @@ export function IssueDetailModal({
           </div>
         </header>
 
+        {infoMsg && (
+          <div className="px-6 py-2 bg-emerald-50 dark:bg-emerald-950/50 border-b border-emerald-200 dark:border-emerald-900 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+            {infoMsg}
+          </div>
+        )}
         {errorMsg && (
           <div className="px-6 py-2 bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300 text-xs border-b border-red-200 dark:border-red-900">
             {errorMsg}

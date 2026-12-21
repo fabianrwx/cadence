@@ -53,12 +53,17 @@ func runSelfTest(args []string) error {
 	}
 	checked := 0
 	for _, p := range projects {
-		if p.GitCredentialEncrypted == "" {
-			continue
+		if p.GitCredentialEncrypted != "" {
+			checked++
+			if _, err := secret.Decrypt(p.GitCredentialEncrypted, key); err != nil {
+				return fmt.Errorf("self-test FAILED on project %s (%s) git credential: %w", p.Key, p.ID, err)
+			}
 		}
-		checked++
-		if _, err := secret.Decrypt(p.GitCredentialEncrypted, key); err != nil {
-			return fmt.Errorf("self-test FAILED on project %s (%s): %w", p.Key, p.ID, err)
+		if p.WebhookSecretEncrypted != "" {
+			checked++
+			if _, err := secret.Decrypt(p.WebhookSecretEncrypted, key); err != nil {
+				return fmt.Errorf("self-test FAILED on project %s (%s) webhook secret: %w", p.Key, p.ID, err)
+			}
 		}
 	}
 	provCreds, err := st.ListProviderCredentials(ctx)
@@ -124,23 +129,45 @@ func runRotateKey(args []string) error {
 	}
 
 	type planItem struct {
-		id, key, nextCT string
+		id, key, nextGitCT, nextWebhookCT string
+		updateGit, updateWebhook          bool
 	}
 	var plan []planItem
 	for _, p := range projects {
-		if p.GitCredentialEncrypted == "" {
-			continue
+		var item planItem
+		item.id, item.key = p.ID, p.Key
+		if p.GitCredentialEncrypted != "" {
+			if *revokeAll {
+				item.updateGit = true
+				item.nextGitCT = ""
+			} else {
+				rot, changed, err := secret.Reencrypt(p.GitCredentialEncrypted, oldKey, newKey)
+				if err != nil {
+					return fmt.Errorf("rotate-key: project %s git: %w", p.Key, err)
+				}
+				if changed {
+					item.updateGit = true
+					item.nextGitCT = rot
+				}
+			}
 		}
-		if *revokeAll {
-			plan = append(plan, planItem{id: p.ID, key: p.Key, nextCT: ""})
-			continue
+		if p.WebhookSecretEncrypted != "" {
+			if *revokeAll {
+				item.updateWebhook = true
+				item.nextWebhookCT = ""
+			} else {
+				rot, changed, err := secret.Reencrypt(p.WebhookSecretEncrypted, oldKey, newKey)
+				if err != nil {
+					return fmt.Errorf("rotate-key: project %s webhook: %w", p.Key, err)
+				}
+				if changed {
+					item.updateWebhook = true
+					item.nextWebhookCT = rot
+				}
+			}
 		}
-		rot, changed, err := secret.Reencrypt(p.GitCredentialEncrypted, oldKey, newKey)
-		if err != nil {
-			return fmt.Errorf("rotate-key: project %s: %w", p.Key, err)
-		}
-		if changed {
-			plan = append(plan, planItem{id: p.ID, key: p.Key, nextCT: rot})
+		if item.updateGit || item.updateWebhook {
+			plan = append(plan, item)
 		}
 	}
 
@@ -190,8 +217,15 @@ func runRotateKey(args []string) error {
 	defer func() { _ = tx.Rollback() }()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	for _, item := range plan {
-		if _, err := tx.ExecContext(ctx, `UPDATE projects SET git_credential_encrypted = ?, updated_at = ? WHERE id = ?`, item.nextCT, now, item.id); err != nil {
-			return err
+		if item.updateGit {
+			if _, err := tx.ExecContext(ctx, `UPDATE projects SET git_credential_encrypted = ?, updated_at = ? WHERE id = ?`, item.nextGitCT, now, item.id); err != nil {
+				return err
+			}
+		}
+		if item.updateWebhook {
+			if _, err := tx.ExecContext(ctx, `UPDATE projects SET webhook_secret_encrypted = ?, updated_at = ? WHERE id = ?`, item.nextWebhookCT, now, item.id); err != nil {
+				return err
+			}
 		}
 	}
 	for _, item := range provPlan {

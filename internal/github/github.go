@@ -29,6 +29,48 @@ type PullRequest struct {
 	Base    string `json:"-"`
 }
 
+type Label struct {
+	Name string `json:"name"`
+}
+
+type Actor struct {
+	Login string `json:"login"`
+}
+
+// Issue represents a GitHub repository issue (excluding pull requests).
+type Issue struct {
+	Number      int             `json:"number"`
+	Title       string          `json:"title"`
+	Body        string          `json:"body"`
+	State       string          `json:"state"`
+	HTMLURL     string          `json:"html_url"`
+	User        Actor           `json:"user"`
+	Labels      []Label         `json:"labels"`
+	PullRequest json.RawMessage `json:"pull_request,omitempty"`
+}
+
+// PullRequestReview represents one submitted PR review (e.g. CHANGES_REQUESTED).
+type PullRequestReview struct {
+	ID          int64  `json:"id"`
+	State       string `json:"state"`
+	Body        string `json:"body"`
+	HTMLURL     string `json:"html_url"`
+	User        Actor  `json:"user"`
+	SubmittedAt string `json:"submitted_at"`
+}
+
+// PullRequestReviewComment represents one inline diff review comment on a PR.
+type PullRequestReviewComment struct {
+	ID        int64  `json:"id"`
+	Body      string `json:"body"`
+	Path      string `json:"path"`
+	Line      int    `json:"line"`
+	OrigLine  int    `json:"original_line"`
+	HTMLURL   string `json:"html_url"`
+	User      Actor  `json:"user"`
+	CreatedAt string `json:"created_at"`
+}
+
 // EffectiveState returns "merged" when Merged is true, otherwise GitHub's state ("open"/"closed").
 func (p PullRequest) EffectiveState() string {
 	if p.Merged {
@@ -170,6 +212,115 @@ func (c *Client) findOpenPullRequest(ctx context.Context, owner, repo, head, bas
 	}
 	prs[0].Head, prs[0].Base = head, base
 	return prs[0], true, nil
+}
+
+// ListIssues returns open non-PR GitHub issues, optionally filtered by label.
+func (c *Client) ListIssues(ctx context.Context, owner, repo, label string) ([]Issue, error) {
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	if owner == "" || repo == "" {
+		return nil, fmt.Errorf("github: owner and repo are required")
+	}
+	q := url.Values{}
+	q.Set("state", "open")
+	q.Set("per_page", "50")
+	if strings.TrimSpace(label) != "" {
+		q.Set("labels", strings.TrimSpace(label))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url("/repos/%s/%s/issues?%s", owner, repo, q.Encode()), nil)
+	if err != nil {
+		return nil, fmt.Errorf("github: build list issues request: %w", err)
+	}
+	c.setHeaders(req)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("github: list issues: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("github: list issues: unexpected status %d: %s", resp.StatusCode, readErrorBody(resp.Body))
+	}
+	var all []Issue
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&all); err != nil {
+		return nil, fmt.Errorf("github: decode issues: %w", err)
+	}
+	// GitHub's /issues endpoint includes pull requests; filter them out.
+	out := make([]Issue, 0, len(all))
+	for _, iss := range all {
+		if len(iss.PullRequest) > 0 && string(iss.PullRequest) != "null" {
+			continue
+		}
+		out = append(out, iss)
+	}
+	return out, nil
+}
+
+// CreateIssueComment posts a markdown comment on a GitHub issue or pull request.
+func (c *Client) CreateIssueComment(ctx context.Context, owner, repo string, number int, body string) error {
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	if owner == "" || repo == "" || number <= 0 || strings.TrimSpace(body) == "" {
+		return fmt.Errorf("github: owner, repo, issue number, and body are required")
+	}
+	raw, _ := json.Marshal(map[string]string{"body": body})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url("/repos/%s/%s/issues/%d/comments", owner, repo, number), bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Errorf("github: build comment request: %w", err)
+	}
+	c.setHeaders(req)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return fmt.Errorf("github: create issue comment: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("github: create issue comment #%d: unexpected status %d: %s", number, resp.StatusCode, readErrorBody(resp.Body))
+	}
+	return nil
+}
+
+// ListPullRequestReviews returns submitted reviews on a PR (e.g., CHANGES_REQUESTED).
+func (c *Client) ListPullRequestReviews(ctx context.Context, owner, repo string, prNumber int) ([]PullRequestReview, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url("/repos/%s/%s/pulls/%d/reviews?per_page=50", owner, repo, prNumber), nil)
+	if err != nil {
+		return nil, fmt.Errorf("github: build list reviews request: %w", err)
+	}
+	c.setHeaders(req)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("github: list PR reviews: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("github: list PR #%d reviews: unexpected status %d: %s", prNumber, resp.StatusCode, readErrorBody(resp.Body))
+	}
+	var out []PullRequestReview
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&out); err != nil {
+		return nil, fmt.Errorf("github: decode PR reviews: %w", err)
+	}
+	return out, nil
+}
+
+// ListPullRequestReviewComments returns inline file/line review comments on a PR.
+func (c *Client) ListPullRequestReviewComments(ctx context.Context, owner, repo string, prNumber int) ([]PullRequestReviewComment, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url("/repos/%s/%s/pulls/%d/comments?per_page=50", owner, repo, prNumber), nil)
+	if err != nil {
+		return nil, fmt.Errorf("github: build list PR comments request: %w", err)
+	}
+	c.setHeaders(req)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("github: list PR review comments: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("github: list PR #%d review comments: unexpected status %d: %s", prNumber, resp.StatusCode, readErrorBody(resp.Body))
+	}
+	var out []PullRequestReviewComment
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&out); err != nil {
+		return nil, fmt.Errorf("github: decode PR review comments: %w", err)
+	}
+	return out, nil
 }
 
 func (c *Client) url(format string, args ...any) string {

@@ -22,6 +22,7 @@ import (
 	"github.com/fabianrwx/cadence/internal/events"
 	"github.com/fabianrwx/cadence/internal/hostallow"
 	"github.com/fabianrwx/cadence/internal/mcp"
+	"github.com/fabianrwx/cadence/internal/notify"
 	"github.com/fabianrwx/cadence/internal/orchestrator"
 	"github.com/fabianrwx/cadence/internal/preview"
 	"github.com/fabianrwx/cadence/internal/reconciler"
@@ -155,6 +156,34 @@ func runServe(args []string) error {
 	svc.SetReposDir(filepath.Join(*dataDir, "repos"))
 	svc.SetToolsDir(toolsDir)
 	svc.SetManagedReposOnly(*authMode == "team")
+	if ghAPI := strings.TrimSpace(os.Getenv("CADENCE_GITHUB_API_URL")); ghAPI != "" {
+		svc.SetGitHubBaseURL(ghAPI)
+	}
+
+	// Periodic background bidirectional GitHub sync for projects that enable it.
+	go func() {
+		ticker := time.NewTicker(60 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				projs, err := st.ListProjects(ctx)
+				if err != nil {
+					continue
+				}
+				for _, p := range projs {
+					if !p.GitHubSyncEnabled || !p.HasGitCredential || p.RepoURL == "" {
+						continue
+					}
+					if _, err := svc.SyncProjectGitHub(ctx, p.Key, "github-sync-worker"); err != nil {
+						log.Printf("github sync %s warning: %v", p.Key, err)
+					}
+				}
+			}
+		}
+	}()
 	if *authMode == "team" {
 		setupToken, needed, err := svc.EnsureSetupToken(ctx)
 		if err != nil {
@@ -177,6 +206,8 @@ func runServe(args []string) error {
 
 	rec := reconciler.New(st, bus, encKey)
 	rec.Start(ctx)
+	notifier := notify.NewDispatcher(st, bus, encKey)
+	notifier.Start(ctx)
 	prevMgr := preview.NewManager()
 	defer prevMgr.Shutdown()
 

@@ -342,13 +342,16 @@ func (s *Store) PruneExpiredSessions(ctx context.Context) error {
 
 func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 	var p Project
-	var stackJSON, hostsJSON, globsJSON, autonomy string
-	var preQAGate int
+	var stackJSON, hostsJSON, globsJSON, webhookEventsJSON, autonomy string
+	var preQAGate, ghSync int
 	err := row.Scan(
 		&p.ID, &p.Key, &p.Slug, &p.Name, &p.Description, &p.RootDir, &p.DefaultBranch,
 		&stackJSON, &p.APITokenHash, &p.RepoURL, &p.GitUsername, &p.GitCredentialEncrypted,
 		&hostsJSON, &autonomy, &p.MaxConcurrentRuns, &p.MaxReworkRounds, &p.MaxHealAttempts,
-		&globsJSON, &p.TestCommand, &p.PreviewCommand, &preQAGate, &p.BudgetLimitUSD, &p.DefaultIssueBudgetUSD,
+		&globsJSON, &p.TestCommand, &p.PreviewCommand, &preQAGate,
+		&ghSync, &p.GitHubSyncLabel, &p.GitHubLastSyncedAt,
+		&p.WebhookURL, &p.WebhookSecretEncrypted, &webhookEventsJSON,
+		&p.BudgetLimitUSD, &p.DefaultIssueBudgetUSD,
 		&p.NextIssueNumber, &p.NextEpicNumber, &p.CreatedAt, &p.UpdatedAt,
 	)
 	if err != nil {
@@ -357,9 +360,12 @@ func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 	p.Stack = unmarshalStringSlice(stackJSON)
 	p.AllowedHosts = unmarshalStringSlice(hostsJSON)
 	p.ProtectedGlobs = unmarshalStringSlice(globsJSON)
+	p.WebhookEvents = unmarshalStringSlice(webhookEventsJSON)
 	p.AutonomyMode = domain.AutonomyMode(autonomy)
 	p.PreQAGateEnabled = preQAGate != 0
+	p.GitHubSyncEnabled = ghSync != 0
 	p.HasGitCredential = p.GitCredentialEncrypted != ""
+	p.HasWebhookSecret = p.WebhookSecretEncrypted != ""
 	return p, nil
 }
 
@@ -367,7 +373,10 @@ const projectColumns = `
 	id, key, slug, name, description, root_dir, default_branch,
 	stack_json, api_token_hash, repo_url, git_username, git_credential_encrypted,
 	allowed_hosts_json, autonomy_mode, max_concurrent_runs, max_rework_rounds, max_heal_attempts,
-	protected_globs_json, test_command, preview_command, pre_qa_gate_enabled, budget_limit_usd, default_issue_budget_usd,
+	protected_globs_json, test_command, preview_command, pre_qa_gate_enabled,
+	github_sync_enabled, github_sync_label, github_last_synced_at,
+	webhook_url, webhook_secret_encrypted, webhook_events_json,
+	budget_limit_usd, default_issue_budget_usd,
 	next_issue_number, next_epic_number, created_at, updated_at`
 
 func (s *Store) CreateProject(ctx context.Context, p Project) (Project, error) {
@@ -403,13 +412,22 @@ func (s *Store) CreateProject(ctx context.Context, p Project) (Project, error) {
 	if p.NextEpicNumber <= 0 {
 		p.NextEpicNumber = 1
 	}
+	if p.GitHubSyncLabel == "" {
+		p.GitHubSyncLabel = "cadence"
+	}
+	if len(p.WebhookEvents) == 0 {
+		p.WebhookEvents = []string{"needs_human", "merge_failed", "epic_pr_opened", "budget_alert"}
+	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO projects (`+projectColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.ID, p.Key, p.Slug, p.Name, p.Description, p.RootDir, p.DefaultBranch,
 		marshalStringSlice(p.Stack), p.APITokenHash, p.RepoURL, p.GitUsername, p.GitCredentialEncrypted,
 		marshalStringSlice(p.AllowedHosts), string(p.AutonomyMode), p.MaxConcurrentRuns, p.MaxReworkRounds, p.MaxHealAttempts,
-		marshalStringSlice(p.ProtectedGlobs), p.TestCommand, p.PreviewCommand, boolToInt(p.PreQAGateEnabled), p.BudgetLimitUSD, p.DefaultIssueBudgetUSD,
+		marshalStringSlice(p.ProtectedGlobs), p.TestCommand, p.PreviewCommand, boolToInt(p.PreQAGateEnabled),
+		boolToInt(p.GitHubSyncEnabled), p.GitHubSyncLabel, p.GitHubLastSyncedAt,
+		p.WebhookURL, p.WebhookSecretEncrypted, marshalStringSlice(p.WebhookEvents),
+		p.BudgetLimitUSD, p.DefaultIssueBudgetUSD,
 		p.NextIssueNumber, p.NextEpicNumber, p.CreatedAt, p.UpdatedAt,
 	)
 	if err != nil {
@@ -419,6 +437,7 @@ func (s *Store) CreateProject(ctx context.Context, p Project) (Project, error) {
 		return Project{}, fmt.Errorf("store: create project: %w", err)
 	}
 	p.HasGitCredential = p.GitCredentialEncrypted != ""
+	p.HasWebhookSecret = p.WebhookSecretEncrypted != ""
 	return p, nil
 }
 
@@ -459,12 +478,16 @@ func (s *Store) UpdateProject(ctx context.Context, p Project) (Project, error) {
 			repo_url = ?, git_username = ?, git_credential_encrypted = ?, allowed_hosts_json = ?,
 			autonomy_mode = ?, max_concurrent_runs = ?, max_rework_rounds = ?, max_heal_attempts = ?,
 			protected_globs_json = ?, test_command = ?, preview_command = ?, pre_qa_gate_enabled = ?,
+			github_sync_enabled = ?, github_sync_label = ?, github_last_synced_at = ?,
+			webhook_url = ?, webhook_secret_encrypted = ?, webhook_events_json = ?,
 			budget_limit_usd = ?, default_issue_budget_usd = ?, updated_at = ?
 		WHERE id = ?`,
 		p.Name, p.Description, p.RootDir, p.DefaultBranch, marshalStringSlice(p.Stack),
 		p.RepoURL, p.GitUsername, p.GitCredentialEncrypted, marshalStringSlice(p.AllowedHosts),
 		string(p.AutonomyMode), p.MaxConcurrentRuns, p.MaxReworkRounds, p.MaxHealAttempts,
 		marshalStringSlice(p.ProtectedGlobs), p.TestCommand, p.PreviewCommand, boolToInt(p.PreQAGateEnabled),
+		boolToInt(p.GitHubSyncEnabled), p.GitHubSyncLabel, p.GitHubLastSyncedAt,
+		p.WebhookURL, p.WebhookSecretEncrypted, marshalStringSlice(p.WebhookEvents),
 		p.BudgetLimitUSD, p.DefaultIssueBudgetUSD, p.UpdatedAt, p.ID,
 	)
 	if err != nil {
@@ -474,7 +497,16 @@ func (s *Store) UpdateProject(ctx context.Context, p Project) (Project, error) {
 		return Project{}, ErrNotFound
 	}
 	p.HasGitCredential = p.GitCredentialEncrypted != ""
+	p.HasWebhookSecret = p.WebhookSecretEncrypted != ""
 	return p, nil
+}
+
+func (s *Store) TouchProjectGitHubSynced(ctx context.Context, projectID, syncedAt string) error {
+	if syncedAt == "" {
+		syncedAt = nowUTC()
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE projects SET github_last_synced_at = ?, updated_at = ? WHERE id = ?`, syncedAt, nowUTC(), projectID)
+	return err
 }
 
 func (s *Store) DeleteProject(ctx context.Context, id string) error {

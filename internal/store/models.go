@@ -72,6 +72,13 @@ type Project struct {
 	TestCommand            string              `json:"test_command"`
 	PreviewCommand         string              `json:"preview_command"`
 	PreQAGateEnabled       bool                `json:"pre_qa_gate_enabled"`
+	GitHubSyncEnabled      bool                `json:"github_sync_enabled"`
+	GitHubSyncLabel        string              `json:"github_sync_label"`
+	GitHubLastSyncedAt     string              `json:"github_last_synced_at"`
+	WebhookURL             string              `json:"webhook_url"`
+	WebhookSecretEncrypted string              `json:"-"`
+	HasWebhookSecret       bool                `json:"has_webhook_secret"`
+	WebhookEvents          []string            `json:"webhook_events"`
 	BudgetLimitUSD         float64             `json:"budget_limit_usd"`
 	DefaultIssueBudgetUSD  float64             `json:"default_issue_budget_usd"`
 	NextIssueNumber        int64               `json:"next_issue_number"`
@@ -164,6 +171,8 @@ type Issue struct {
 	CostUSD            float64               `json:"cost_usd"`
 	TokensIn           int64                 `json:"tokens_in"`
 	TokensOut          int64                 `json:"tokens_out"`
+	GitHubIssueNumber  int                   `json:"github_issue_number,omitempty"`
+	GitHubIssueURL     string                `json:"github_issue_url,omitempty"`
 	CreatedByUserID    string                `json:"created_by_user_id,omitempty"`
 	CreatedAt          string                `json:"created_at"`
 	UpdatedAt          string                `json:"updated_at"`

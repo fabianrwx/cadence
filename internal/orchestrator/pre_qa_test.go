@@ -127,3 +127,66 @@ func TestDeterministicPreQAGateSkipsQAOnFailureAndPassesOnGreen(t *testing.T) {
 		t.Fatalf("unexpected QA request after passing Pre-QA gate: %+v", qaReq)
 	}
 }
+
+func TestRefineIssueSpecDispatchesLeadArchitectAndUpdatesSpecOnly(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "refine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	bus := events.NewBus()
+	key, _ := secret.DeriveKey("refine-key")
+	svc := service.New(st, bus, key)
+	u, err := svc.EnsureLocalUser(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj, err := svc.CreateProject(ctx, service.CreateProjectInput{
+		Key:               "REF",
+		Name:              "Refine Test",
+		RootDir:           t.TempDir(),
+		SeedStarterAgents: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	iss, err := svc.CreateIssue(ctx, proj.Key, u.ID, service.CreateIssueInput{
+		Title:  "Add webhook signature verification",
+		Status: domain.StatusTodo,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recRunner := newRecordingRunner()
+	mgr := runner.NewManager(st, bus, recRunner)
+	orch := New(st, bus, mgr, recRunner, "http://127.0.0.1:8080")
+
+	agentName, err := orch.RefineIssueSpec(ctx, proj.Key, iss.Key)
+	if err != nil || !strings.Contains(agentName, "Aria") {
+		t.Fatalf("RefineIssueSpec: agent=%q err=%v", agentName, err)
+	}
+	req := recRunner.waitReq(t, func(r runner.RunRequest) bool {
+		return r.AgentHandle == "aria-lead" && strings.Contains(r.Prompt, "cadence_refine_issue")
+	})
+	if !strings.Contains(req.Prompt, "DO NOT modify repository source files") {
+		t.Fatalf("expected read-only instruction in refine prompt, got %s", req.Prompt)
+	}
+
+	// Verify RefineIssueSpecFields enriches description/AC/points without changing status.
+	refined, err := svc.RefineIssueSpecFields(ctx, proj.Key, iss.Key,
+		"Verify HMAC-SHA256 headers in internal/notify/webhook.go.",
+		[]string{"Reject missing signatures", "Use hmac.Equal constant-time check", "Add unit tests"},
+		3, domain.DisciplineSecurity,
+	)
+	if err != nil {
+		t.Fatalf("RefineIssueSpecFields: %v", err)
+	}
+	if refined.Status != domain.StatusTodo || len(refined.AcceptanceCriteria) != 3 || refined.StoryPoints != 3 || refined.Discipline != domain.DisciplineSecurity {
+		t.Fatalf("unexpected refined issue: %+v", refined)
+	}
+}
