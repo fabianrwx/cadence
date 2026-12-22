@@ -1,6 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { GitBranch, GitPullRequest, Plus, Sparkles, Trash2 } from 'lucide-react'
+import { AlertCircle, CheckCircle2, GitBranch, GitPullRequest, Loader2, Plus, Sparkles, Trash2 } from 'lucide-react'
 import { api } from '../api'
 import type { Epic } from '../types'
 import { StatusLozenge } from './Badges'
@@ -22,15 +22,55 @@ export function EpicsDagView({
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
   const [color, setColor] = useState(EPIC_COLORS[0])
-  const [statusBanner, setStatusBanner] = useState('')
+  const [statusBanner, setStatusBanner] = useState<{ kind: 'info' | 'success' | 'error'; text: string } | null>(null)
+  const [decomposingEpicId, setDecomposingEpicId] = useState<string | null>(null)
+
+  useEffect(() => {
+    const onDecompose = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ type: string; data?: { entity_id?: string; payload?: { epic_key?: string; agent?: string; exit_code?: number; error?: string } } }>).detail
+      if (!detail) return
+      const p = detail.data?.payload
+      if (detail.type === 'started') {
+        if (detail.data?.entity_id) setDecomposingEpicId(detail.data.entity_id)
+        setStatusBanner({
+          kind: 'info',
+          text: `${p?.agent || 'Lead Architect'} is breaking down ${p?.epic_key || 'this Epic'} into stories and dependencies...`,
+        })
+      } else if (detail.type === 'finished') {
+        setDecomposingEpicId(null)
+        if ((p?.exit_code ?? 0) !== 0 || p?.error) {
+          setStatusBanner({
+            kind: 'error',
+            text: `Decomposition of ${p?.epic_key || 'Epic'} failed (exit ${p?.exit_code ?? 1}): ${p?.error || 'Check container logs for details.'}`,
+          })
+        } else {
+          setStatusBanner({
+            kind: 'success',
+            text: `${p?.agent || 'Lead Architect'} finished breaking down ${p?.epic_key || 'Epic'} — new stories and dependencies are now on your board.`,
+          })
+        }
+        void qc.invalidateQueries({ queryKey: ['epics', projectKey] })
+        void qc.invalidateQueries({ queryKey: ['issues', projectKey] })
+        void qc.invalidateQueries({ queryKey: ['dag', projectKey] })
+      }
+    }
+    window.addEventListener('cadence:epic-decompose', onDecompose)
+    return () => window.removeEventListener('cadence:epic-decompose', onDecompose)
+  }, [projectKey, qc])
 
   const decomposeMut = useMutation({
     mutationFn: (epicId: string) => api.decomposeEpic(projectKey, epicId),
+    onMutate: (epicId) => setDecomposingEpicId(epicId),
     onSuccess: (res) => {
-      setStatusBanner(`${res.agent} is breaking down this Epic into ranked, dependency-linked stories...`)
-      setTimeout(() => setStatusBanner(''), 6000)
+      setStatusBanner({
+        kind: 'info',
+        text: `${res.agent} is breaking down this Epic into ranked, dependency-linked stories...`,
+      })
     },
-    onError: (err: Error) => setStatusBanner(`Decomposition failed: ${err.message}`),
+    onError: (err: Error) => {
+      setDecomposingEpicId(null)
+      setStatusBanner({ kind: 'error', text: `Decomposition failed: ${err.message}` })
+    },
   })
 
   const dagQuery = useQuery({
@@ -102,8 +142,30 @@ export function EpicsDagView({
       </div>
 
       {statusBanner && (
-        <div className="p-3 rounded-md border border-[var(--brand)]/40 bg-[var(--brand-soft)]/30 text-xs font-medium text-[var(--text-primary)]">
-          {statusBanner}
+        <div
+          className={`flex items-center justify-between gap-3 p-3 rounded-md border text-xs font-medium ${
+            statusBanner.kind === 'error'
+              ? 'border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300'
+              : statusBanner.kind === 'success'
+                ? 'border-emerald-300 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                : 'border-[var(--brand)]/40 bg-[var(--brand-soft)]/30 text-[var(--text-primary)]'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {statusBanner.kind === 'info' && <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-[var(--brand)]" />}
+            {statusBanner.kind === 'success' && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
+            {statusBanner.kind === 'error' && <AlertCircle className="w-3.5 h-3.5 shrink-0" />}
+            <span>{statusBanner.text}</span>
+          </div>
+          {statusBanner.kind !== 'info' && (
+            <button
+              type="button"
+              onClick={() => setStatusBanner(null)}
+              className="text-[11px] opacity-70 hover:opacity-100 shrink-0"
+            >
+              Dismiss
+            </button>
+          )}
         </div>
       )}
 
@@ -213,11 +275,16 @@ export function EpicsDagView({
                       e.stopPropagation()
                       decomposeMut.mutate(ep.id)
                     }}
-                    disabled={decomposeMut.isPending}
+                    disabled={decomposeMut.isPending || decomposingEpicId === ep.id}
                     title="Dispatch Lead Architect to create vertical stories & dependencies for this Epic"
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--brand)]/40 bg-[var(--brand-soft)]/40 text-[var(--brand)] font-semibold hover:bg-[var(--brand-soft)] shrink-0"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--brand)]/40 bg-[var(--brand-soft)]/40 text-[var(--brand)] font-semibold hover:bg-[var(--brand-soft)] disabled:opacity-50 shrink-0"
                   >
-                    <Sparkles className="w-3 h-3" /> Break Down
+                    {decomposingEpicId === ep.id ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3 h-3" />
+                    )}
+                    {decomposingEpicId === ep.id ? 'Breaking Down...' : 'Break Down'}
                   </button>
                 )}
                 {ep.pr_url && (

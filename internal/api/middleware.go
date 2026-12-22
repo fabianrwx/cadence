@@ -34,15 +34,16 @@ const (
 
 // Config holds HTTP server security and runtime configuration.
 type Config struct {
-	AuthMode     AuthMode
-	CookieSecure bool
-	TrustProxy   bool
-	SessionTTL   time.Duration
-	Runs         *runner.Manager
-	Reconciler   *reconciler.Reconciler
-	Orchestrator *orchestrator.Orchestrator
-	Previews     *preview.Manager
-	Broker       *broker.Broker
+	AuthMode        AuthMode
+	CookieSecure    bool
+	TrustProxy      bool
+	LoopbackBaseURL string
+	SessionTTL      time.Duration
+	Runs            *runner.Manager
+	Reconciler      *reconciler.Reconciler
+	Orchestrator    *orchestrator.Orchestrator
+	Previews        *preview.Manager
+	Broker          *broker.Broker
 }
 
 func currentUser(ctx context.Context) (store.User, bool) {

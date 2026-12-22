@@ -8,8 +8,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/fabianrwx/cadence/internal/events"
 	"github.com/fabianrwx/cadence/internal/secret"
@@ -618,5 +620,61 @@ func TestAPIMissionControlSnapshot(t *testing.T) {
 	}
 	if len(snap.ActiveRuns) != 1 || snap.ActiveRuns[0].IssueKey != "OPS-1" || len(snap.ActiveRuns[0].Events) != 1 || snap.TotalTokensIn != 1200 {
 		t.Fatalf("unexpected MissionControl snapshot: %+v", snap)
+	}
+}
+
+func TestLoopbackMCPConfigAndReverseProxyEndpoints(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "cadence.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	key, _ := secret.DeriveKey("loopback-mcp-test")
+	svc := service.New(st, events.NewBus(), key)
+
+	srv, err := NewServer(ctx, svc, fstest.MapFS{"index.html": {Data: []byte("ok")}}, Config{
+		AuthMode:        AuthLocal,
+		TrustProxy:      true,
+		LoopbackBaseURL: "http://127.0.0.1:8080",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repoDir := t.TempDir()
+	// 1. Creating a project with RootDir auto-provisions <RootDir>/.mcp.json pointing at loopback 127.0.0.1:8080.
+	createReq := httptest.NewRequest(http.MethodPost, "http://cadence.example.com/api/projects", strings.NewReader(
+		`{"key":"AUT","name":"Auto MCP","root_dir":`+strconv.Quote(repoDir)+`}`,
+	))
+	createReq.Header.Set("Content-Type", "application/json")
+	createReq.Header.Set("X-Forwarded-Proto", "https")
+	createRec := httptest.NewRecorder()
+	srv.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/projects failed: %d %s", createRec.Code, createRec.Body.String())
+	}
+	rawMCP, err := os.ReadFile(filepath.Join(repoDir, ".mcp.json"))
+	if err != nil {
+		t.Fatalf("expected auto-provisioned .mcp.json: %v", err)
+	}
+	if !strings.Contains(string(rawMCP), "http://127.0.0.1:8080/mcp") {
+		t.Fatalf("expected loopback MCP endpoint in .mcp.json, got: %s", string(rawMCP))
+	}
+
+	// 2. Rotating MCP token behind TLS proxy returns https:// public endpoint while keeping .mcp.json on loopback.
+	rotReq := httptest.NewRequest(http.MethodPost, "http://cadence.example.com/api/projects/AUT/mcp/token", nil)
+	rotReq.Header.Set("X-Forwarded-Proto", "https")
+	rotRec := httptest.NewRecorder()
+	srv.ServeHTTP(rotRec, rotReq)
+	if rotRec.Code != http.StatusOK {
+		t.Fatalf("POST /mcp/token failed: %d %s", rotRec.Code, rotRec.Body.String())
+	}
+	if !strings.Contains(rotRec.Body.String(), `"https://cadence.example.com/mcp"`) {
+		t.Fatalf("expected https public endpoint in JSON response, got: %s", rotRec.Body.String())
+	}
+	rawMCP2, _ := os.ReadFile(filepath.Join(repoDir, ".mcp.json"))
+	if !strings.Contains(string(rawMCP2), "http://127.0.0.1:8080/mcp") {
+		t.Fatalf("expected loopback endpoint preserved in .mcp.json after rotation, got: %s", string(rawMCP2))
 	}
 }

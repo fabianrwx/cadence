@@ -166,15 +166,42 @@ func (s *Server) callTool(ctx context.Context, proj store.Project, name string, 
 		}))
 
 	case "cadence_create_issue":
+		epicID := argStr("epic_id")
+		if epicID != "" {
+			if epics, err := s.svc.Store().ListEpics(ctx, proj.ID, proj.Key); err == nil {
+				for _, ep := range epics {
+					if ep.ID == epicID || strings.EqualFold(ep.Key, epicID) {
+						epicID = ep.ID
+						break
+					}
+				}
+			}
+		}
+		var acs []store.AcceptanceCriterion
+		if rawAC, ok := args["acceptance_criteria"].([]any); ok {
+			for i, item := range rawAC {
+				switch v := item.(type) {
+				case string:
+					if txt := strings.TrimSpace(v); txt != "" {
+						acs = append(acs, store.AcceptanceCriterion{ID: fmt.Sprintf("ac-%d", i+1), Text: txt})
+					}
+				case map[string]any:
+					if txt, _ := v["text"].(string); strings.TrimSpace(txt) != "" {
+						acs = append(acs, store.AcceptanceCriterion{ID: fmt.Sprintf("ac-%d", i+1), Text: strings.TrimSpace(txt)})
+					}
+				}
+			}
+		}
 		return encode(s.svc.CreateIssue(ctx, proj.Key, "", service.CreateIssueInput{
-			EpicID:      argStr("epic_id"),
-			IssueType:   domain.IssueType(argStr("issue_type")),
-			Title:       argStr("title"),
-			Description: argStr("description"),
-			Discipline:  domain.Discipline(argStr("discipline")),
-			Priority:    domain.Priority(argStr("priority")),
-			StoryPoints: argInt("story_points"),
-			Status:      domain.IssueStatus(argStr("status")),
+			EpicID:             epicID,
+			IssueType:          domain.IssueType(argStr("issue_type")),
+			Title:              argStr("title"),
+			Description:        argStr("description"),
+			AcceptanceCriteria: acs,
+			Discipline:         domain.Discipline(argStr("discipline")),
+			Priority:           domain.Priority(argStr("priority")),
+			StoryPoints:        argInt("story_points"),
+			Status:             domain.IssueStatus(argStr("status")),
 		}))
 
 	case "cadence_add_dependency":
@@ -319,7 +346,17 @@ func toolCatalog() []toolDef {
 		{Name: "cadence_list_board", Description: "List all issues on the current project's board.", InputSchema: obj(map[string]any{})},
 		{Name: "cadence_get_issue", Description: "Fetch an issue and its comments by key (e.g. CORE-42).", InputSchema: obj(map[string]any{"issue_key": str("Issue key")}, "issue_key")},
 		{Name: "cadence_create_epic", Description: "Create a new Epic with an automated integration branch.", InputSchema: obj(map[string]any{"title": str("Epic title"), "description": str("Scope"), "color": str("Hex color")}, "title")},
-		{Name: "cadence_create_issue", Description: "Create a Story, Task, Bug, or Spike.", InputSchema: obj(map[string]any{"title": str("Summary"), "description": str("Details"), "epic_id": str("Optional epic UUID"), "issue_type": str("story|task|bug|spike"), "discipline": str("backend|frontend|devops|qa|security|data|docs|general"), "priority": str("highest|high|medium|low"), "story_points": num("Points"), "status": str("backlog|todo")}, "title")},
+		{Name: "cadence_create_issue", Description: "Create a Story, Task, Bug, or Spike.", InputSchema: obj(map[string]any{
+			"title":               str("Summary"),
+			"description":         str("Details"),
+			"epic_id":             str("Optional epic UUID or key (e.g. EP-1)"),
+			"issue_type":          str("story|task|bug|spike"),
+			"discipline":          str("backend|frontend|fullstack|devops|qa|security|data|docs|general"),
+			"priority":            str("highest|high|medium|low"),
+			"story_points":        num("Points"),
+			"status":              str("backlog|todo"),
+			"acceptance_criteria": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Verifiable acceptance criteria checklist"},
+		}, "title")},
 		{Name: "cadence_add_dependency", Description: "Mark issue_key as blocked by depends_on_key (cycle-safe, same-project).", InputSchema: obj(map[string]any{"issue_key": str("Dependent issue key"), "depends_on_key": str("Prerequisite issue key")}, "issue_key", "depends_on_key")},
 		{Name: "cadence_refine_issue", Description: "Enrich an issue specification with concrete description, acceptance criteria, story points, and discipline (never mutates status).", InputSchema: obj(map[string]any{
 			"issue_key":           str("Issue key (e.g. CORE-12)"),

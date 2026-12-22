@@ -319,15 +319,11 @@ func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRu
 		}
 	}
 
-	extraEnv := []string{
-		"CADENCE_PROJECT_KEY=" + proj.Key,
-		"CADENCE_ISSUE_KEY=" + iss.Key,
-		"CADENCE_RUN_ID=" + runID,
-		"CADENCE_AGENT_HANDLE=" + ag.Handle,
-	}
-	if in.BaseAPIURL != "" {
-		extraEnv = append(extraEnv, "CADENCE_API_URL="+in.BaseAPIURL)
-	}
+	mcpCfg, toolsBinDir, extraBinDirs, extraEnv := m.PrepareRunEnv(ctx, proj, *ag, workDir, in.BaseAPIURL)
+	extraEnv = append(extraEnv,
+		"CADENCE_ISSUE_KEY="+iss.Key,
+		"CADENCE_RUN_ID="+runID,
+	)
 
 	// Mint per-run capability-scoped Git credential token when repo has stored credentials.
 	if credBroker != nil && proj.HasGitCredential && proj.RepoURL != "" && in.BaseAPIURL != "" {
@@ -339,70 +335,6 @@ func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRu
 					_ = vcs.ConfigureCredentialHelper(ctx, proj.RootDir, proj.RepoURL, brokerURL, mcp.CadenceCommand(), proj.AllowedHosts)
 				}
 			}
-		}
-	}
-
-	var mcpCfg string
-	var mcpURL, mcpToken string
-	if proj.RootDir != "" {
-		candidate := filepath.Join(proj.RootDir, ".mcp.json")
-		if raw, err := os.ReadFile(candidate); err == nil {
-			mcpCfg = candidate
-			mcpURL, mcpToken = extractCadenceMCPFromConfig(raw)
-		}
-	}
-	if mcpURL != "" && mcpToken != "" {
-		extraEnv = append(extraEnv, "CADENCE_MCP_URL="+mcpURL, "CADENCE_MCP_TOKEN="+mcpToken)
-	}
-	if strings.EqualFold(ag.Provider, "gemini") {
-		extraEnv = append(extraEnv, "GEMINI_CLI_TRUST_WORKSPACE=true")
-		if mcpURL != "" && mcpToken != "" && workDir != "" {
-			_ = ensureGeminiMCPSettings(ctx, proj.RootDir, workDir, mcpURL, mcpToken)
-		}
-	}
-
-	m.mu.Lock()
-	toolsDir := m.toolsDir
-	miseDir := m.miseDir
-	encKey := m.encKey
-	m.mu.Unlock()
-
-	// Inject decrypted vault API keys ONLY for this agent's provider when the
-	// container environment does not already provide the env var.
-	if len(encKey) == 32 {
-		for _, envVar := range ProviderEnvVars(ag.Provider) {
-			if strings.TrimSpace(os.Getenv(envVar)) != "" {
-				continue
-			}
-			if cred, credErr := m.store.GetProviderCredential(ctx, envVar); credErr == nil && cred.CredentialEncrypted != "" {
-				if pt, decErr := secret.Decrypt(cred.CredentialEncrypted, encKey); decErr == nil && strings.TrimSpace(pt) != "" {
-					extraEnv = append(extraEnv, envVar+"="+strings.TrimSpace(pt))
-				}
-			}
-		}
-	}
-
-	var toolsBinDir string
-	if toolsDir != "" {
-		toolsBinDir = filepath.Join(toolsDir, "node_modules", ".bin")
-	}
-	var extraBinDirs []string
-	if miseDir != "" {
-		extraBinDirs = append(extraBinDirs, filepath.Join(miseDir, "shims"))
-		if strings.TrimSpace(os.Getenv("MISE_DATA_DIR")) == "" {
-			extraEnv = append(extraEnv, "MISE_DATA_DIR="+miseDir)
-		}
-		if strings.TrimSpace(os.Getenv("MISE_CONFIG_DIR")) == "" {
-			extraEnv = append(extraEnv, "MISE_CONFIG_DIR="+filepath.Join(miseDir, "config"))
-		}
-		if strings.TrimSpace(os.Getenv("MISE_STATE_DIR")) == "" {
-			extraEnv = append(extraEnv, "MISE_STATE_DIR="+filepath.Join(miseDir, "state"))
-		}
-		if strings.TrimSpace(os.Getenv("MISE_CACHE_DIR")) == "" {
-			extraEnv = append(extraEnv, "MISE_CACHE_DIR="+filepath.Join(filepath.Dir(miseDir), "cache", "mise"))
-		}
-		if strings.TrimSpace(os.Getenv("MISE_YES")) == "" {
-			extraEnv = append(extraEnv, "MISE_YES=1")
 		}
 	}
 
@@ -450,6 +382,106 @@ func (m *Manager) Dispatch(ctx context.Context, in DispatchInput) (store.AgentRu
 
 	go m.supervise(proj, iss, *ag, runRec, handle, releaseSlot)
 	return runRec, nil
+}
+
+// PrepareRunEnv constructs the shared agent runtime environment (MCP config,
+// Gemini .gemini/settings.json, scoped vault provider API keys, managed tools
+// & mise shim PATHs, and per-agent Git author identity) so both issue runs and
+// Lead Architect epic decompositions share identical security and runtime wiring.
+func (m *Manager) PrepareRunEnv(ctx context.Context, proj store.Project, ag store.Agent, workDir, baseAPIURL string) (mcpCfg, toolsBinDir string, extraBinDirs, extraEnv []string) {
+	extraEnv = []string{
+		"CADENCE_PROJECT_KEY=" + proj.Key,
+		"CADENCE_AGENT_HANDLE=" + ag.Handle,
+	}
+	if baseAPIURL != "" {
+		extraEnv = append(extraEnv, "CADENCE_API_URL="+baseAPIURL)
+	}
+
+	// Ensure git commit works inside fresh containers without manual git config,
+	// and attribute commits cleanly to the agent that authored them.
+	authorName := strings.TrimSpace(ag.Name)
+	if authorName == "" {
+		authorName = "Cadence Agent"
+	}
+	authorHandle := strings.TrimSpace(strings.TrimPrefix(ag.Handle, "@"))
+	if authorHandle == "" {
+		authorHandle = "agent"
+	}
+	if strings.TrimSpace(os.Getenv("GIT_AUTHOR_NAME")) == "" {
+		extraEnv = append(extraEnv, "GIT_AUTHOR_NAME="+authorName)
+	}
+	if strings.TrimSpace(os.Getenv("GIT_AUTHOR_EMAIL")) == "" {
+		extraEnv = append(extraEnv, "GIT_AUTHOR_EMAIL="+authorHandle+"@cadence.local")
+	}
+	if strings.TrimSpace(os.Getenv("GIT_COMMITTER_NAME")) == "" {
+		extraEnv = append(extraEnv, "GIT_COMMITTER_NAME=Cadence")
+	}
+	if strings.TrimSpace(os.Getenv("GIT_COMMITTER_EMAIL")) == "" {
+		extraEnv = append(extraEnv, "GIT_COMMITTER_EMAIL=cadence@cadence.local")
+	}
+
+	var mcpURL, mcpToken string
+	if proj.RootDir != "" {
+		candidate := filepath.Join(proj.RootDir, ".mcp.json")
+		if raw, err := os.ReadFile(candidate); err == nil {
+			mcpCfg = candidate
+			mcpURL, mcpToken = extractCadenceMCPFromConfig(raw)
+		}
+	}
+	if mcpURL != "" && mcpToken != "" {
+		extraEnv = append(extraEnv, "CADENCE_MCP_URL="+mcpURL, "CADENCE_MCP_TOKEN="+mcpToken)
+	}
+	if strings.EqualFold(ag.Provider, "gemini") {
+		extraEnv = append(extraEnv, "GEMINI_CLI_TRUST_WORKSPACE=true")
+		if mcpURL != "" && mcpToken != "" && workDir != "" {
+			_ = ensureGeminiMCPSettings(ctx, proj.RootDir, workDir, mcpURL, mcpToken)
+		}
+	}
+
+	m.mu.Lock()
+	toolsDir := m.toolsDir
+	miseDir := m.miseDir
+	encKey := m.encKey
+	m.mu.Unlock()
+
+	// Inject decrypted vault API keys ONLY for this agent's provider when the
+	// container environment does not already provide the env var.
+	if len(encKey) == 32 {
+		for _, envVar := range ProviderEnvVars(ag.Provider) {
+			if strings.TrimSpace(os.Getenv(envVar)) != "" {
+				continue
+			}
+			if cred, credErr := m.store.GetProviderCredential(ctx, envVar); credErr == nil && cred.CredentialEncrypted != "" {
+				if pt, decErr := secret.Decrypt(cred.CredentialEncrypted, encKey); decErr == nil && strings.TrimSpace(pt) != "" {
+					extraEnv = append(extraEnv, envVar+"="+strings.TrimSpace(pt))
+				}
+			}
+		}
+	}
+
+	if toolsDir != "" {
+		toolsBinDir = filepath.Join(toolsDir, "node_modules", ".bin")
+	}
+	if miseDir != "" {
+		extraBinDirs = append(extraBinDirs, filepath.Join(miseDir, "shims"))
+		if strings.TrimSpace(os.Getenv("MISE_DATA_DIR")) == "" {
+			extraEnv = append(extraEnv, "MISE_DATA_DIR="+miseDir)
+		}
+		if strings.TrimSpace(os.Getenv("MISE_CONFIG_DIR")) == "" {
+			extraEnv = append(extraEnv, "MISE_CONFIG_DIR="+filepath.Join(miseDir, "config"))
+		}
+		if strings.TrimSpace(os.Getenv("MISE_STATE_DIR")) == "" {
+			extraEnv = append(extraEnv, "MISE_STATE_DIR="+filepath.Join(miseDir, "state"))
+		}
+		if strings.TrimSpace(os.Getenv("MISE_CACHE_DIR")) == "" {
+			extraEnv = append(extraEnv, "MISE_CACHE_DIR="+filepath.Join(filepath.Dir(miseDir), "cache", "mise"))
+		}
+		if strings.TrimSpace(os.Getenv("MISE_YES")) == "" {
+			extraEnv = append(extraEnv, "MISE_YES=1")
+		}
+	}
+
+	return mcpCfg, toolsBinDir, extraBinDirs, extraEnv
 }
 
 // Cancel terminates an active agent run cleanly via its OS process group.

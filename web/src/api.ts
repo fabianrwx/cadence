@@ -334,8 +334,20 @@ export function useProjectEvents(projectKey: string | undefined) {
       void qc.invalidateQueries({ queryKey: ['active-runs', projectKey] })
       void qc.invalidateQueries({ queryKey: ['mission-control', projectKey] })
     })
-    es.addEventListener('epic.decompose.started', refreshIssues)
-    es.addEventListener('epic.decompose.finished', refreshIssues)
+    es.addEventListener('epic.decompose.started', (ev: MessageEvent) => {
+      refreshIssues()
+      try {
+        window.dispatchEvent(new CustomEvent('cadence:epic-decompose', { detail: { type: 'started', data: JSON.parse(ev.data) } }))
+      } catch { /* ignore */ }
+    })
+    es.addEventListener('epic.decompose.finished', (ev: MessageEvent) => {
+      refreshIssues()
+      void qc.invalidateQueries({ queryKey: ['epics', projectKey] })
+      void qc.invalidateQueries({ queryKey: ['dag', projectKey] })
+      try {
+        window.dispatchEvent(new CustomEvent('cadence:epic-decompose', { detail: { type: 'finished', data: JSON.parse(ev.data) } }))
+      } catch { /* ignore */ }
+    })
     es.addEventListener('run.event', () => {
       void qc.invalidateQueries({ queryKey: ['run-events', projectKey] })
       void qc.invalidateQueries({ queryKey: ['issue-detail', projectKey] })

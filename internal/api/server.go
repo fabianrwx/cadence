@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -88,6 +89,11 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 		cfg:        cfg,
 		spaFS:      spaFS,
 		loginLimit: newLoginLimiter(10, time.Minute, cfg.TrustProxy),
+	}
+	if orch != nil {
+		orch.SetEnsureMCPHook(func(hCtx context.Context, projKey string) error {
+			return s.ensureProjectMCPConfig(hCtx, projKey, s.cfg.LoopbackBaseURL)
+		})
 	}
 
 	if cfg.AuthMode == AuthLocal {
@@ -686,6 +692,9 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeServiceError(w, err)
 		return
+	}
+	if proj.RootDir != "" {
+		_ = s.ensureProjectMCPConfig(r.Context(), proj.Key, s.loopbackBaseURL(r))
 	}
 	writeJSON(w, http.StatusCreated, proj)
 }
@@ -1504,6 +1513,57 @@ func (s *Server) handleListRunEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, events)
 }
 
+func (s *Server) loopbackBaseURL(r *http.Request) string {
+	if u := strings.TrimRight(strings.TrimSpace(s.cfg.LoopbackBaseURL), "/"); u != "" {
+		return u
+	}
+	if r != nil && r.Host != "" {
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		return fmt.Sprintf("%s://%s", scheme, r.Host)
+	}
+	return ""
+}
+
+func (s *Server) publicBaseURL(r *http.Request) string {
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	} else if s.cfg.TrustProxy {
+		if xf := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); strings.EqualFold(xf, "https") {
+			scheme = "https"
+		}
+	}
+	return fmt.Sprintf("%s://%s", scheme, r.Host)
+}
+
+// ensureProjectMCPConfig auto-provisions the initial project MCP token and
+// <RootDir>/.mcp.json when a project has a local/cloned repo and no MCP token
+// has been generated yet (never rotating an existing user-configured token).
+func (s *Server) ensureProjectMCPConfig(ctx context.Context, projKey, baseURL string) error {
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if baseURL == "" {
+		return nil
+	}
+	proj, err := s.svc.Store().GetProjectByKeyOrID(ctx, projKey)
+	if err != nil || strings.TrimSpace(proj.RootDir) == "" {
+		return err
+	}
+	if info, statErr := os.Stat(proj.RootDir); statErr != nil || !info.IsDir() {
+		return nil
+	}
+	if _, statErr := os.Stat(filepath.Join(proj.RootDir, ".mcp.json")); statErr == nil {
+		return nil
+	}
+	rawTok, err := s.svc.RotateProjectAPIToken(ctx, proj.Key)
+	if err != nil {
+		return err
+	}
+	return mcp.ReconcileProjectMCPConfig(ctx, proj.RootDir, baseURL, rawTok)
+}
+
 func (s *Server) handleDispatchIssue(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		AgentID    string `json:"agent_id"`
@@ -1512,10 +1572,8 @@ func (s *Server) handleDispatchIssue(w http.ResponseWriter, r *http.Request) {
 		ResumeLast bool   `json:"resume_last"`
 	}
 	_ = decodeJSON(r, &req)
-	baseURL := "http://" + r.Host
-	if r.TLS != nil {
-		baseURL = "https://" + r.Host
-	}
+	baseURL := s.loopbackBaseURL(r)
+	_ = s.ensureProjectMCPConfig(r.Context(), r.PathValue("key"), baseURL)
 	runRec, err := s.runs.Dispatch(r.Context(), runner.DispatchInput{
 		ProjectKey: r.PathValue("key"),
 		IssueKey:   r.PathValue("issueKey"),
@@ -1561,20 +1619,17 @@ func (s *Server) handleRotateMCPToken(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	baseURL := fmt.Sprintf("%s://%s", scheme, r.Host)
+	internalURL := s.loopbackBaseURL(r)
+	publicURL := s.publicBaseURL(r)
 	reconciled := false
 	if proj.RootDir != "" {
-		if err := mcp.ReconcileProjectMCPConfig(r.Context(), proj.RootDir, baseURL, rawTok); err == nil {
+		if err := mcp.ReconcileProjectMCPConfig(r.Context(), proj.RootDir, internalURL, rawTok); err == nil {
 			reconciled = true
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token":            rawTok,
-		"endpoint":         baseURL + "/mcp",
+		"endpoint":         publicURL + "/mcp",
 		"reconciled_file":  reconciled,
 		"stdio_command":    mcp.CadenceCommand(),
 	})

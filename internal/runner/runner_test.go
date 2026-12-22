@@ -439,4 +439,19 @@ func TestGeminiStreamParsingResumeAndMCPSettings(t *testing.T) {
 	if !strings.Contains(lines[1], "--resume gem-live-99") {
 		t.Fatalf("expected --resume gem-live-99 on run 2, got: %s", lines[1])
 	}
+
+	// Verify PrepareRunEnv injects default per-agent Git author/committer identity for container commits.
+	_, _, _, prepEnv := mgr.PrepareRunEnv(ctx, proj, ag, projRoot, "http://127.0.0.1:8080")
+	envJoined := strings.Join(prepEnv, "\n")
+	for _, want := range []string{
+		"GIT_AUTHOR_NAME=Gemini Dev",
+		"GIT_AUTHOR_EMAIL=gemini-dev@cadence.local",
+		"GIT_COMMITTER_NAME=Cadence",
+		"GIT_COMMITTER_EMAIL=cadence@cadence.local",
+		"GEMINI_CLI_TRUST_WORKSPACE=true",
+	} {
+		if !strings.Contains(envJoined, want) {
+			t.Fatalf("expected %q in PrepareRunEnv output, got:\n%s", want, envJoined)
+		}
+	}
 }

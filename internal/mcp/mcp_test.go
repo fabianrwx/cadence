@@ -149,4 +149,39 @@ func TestMCPAuthLifecycleGuardsAndConfigReconcile(t *testing.T) {
 	if !strings.Contains(string(raw), `"postgres"`) || !strings.Contains(string(raw), `"customFlag"`) || !strings.Contains(string(raw), `"cadence"`) {
 		t.Fatalf("expected foreign server and top-level key preserved: %s", raw)
 	}
+
+	// 7. cadence_create_issue supports acceptance_criteria and resolves epic_id by epic key (EP-1).
+	ep, err := svc.CreateEpic(ctx, proj.Key, "", service.CreateEpicInput{Title: "Auth Epic", Description: "Build auth"})
+	if err != nil {
+		t.Fatalf("CreateEpic: %v", err)
+	}
+	createOut, isErr := callTool("cadence_create_issue", map[string]any{
+		"title":               "Add JWT login",
+		"epic_id":             ep.Key,
+		"discipline":          "backend",
+		"story_points":        3,
+		"acceptance_criteria": []string{"Returns 200 on valid login", "Rejects expired tokens"},
+	})
+	if isErr {
+		t.Fatalf("cadence_create_issue with epic_key + acceptance_criteria failed: %s", createOut)
+	}
+	allIssues, err := st.ListIssues(ctx, proj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, it := range allIssues {
+		if it.Title == "Add JWT login" {
+			found = true
+			if it.EpicID != ep.ID {
+				t.Fatalf("expected epic key %s resolved to %s, got %s", ep.Key, ep.ID, it.EpicID)
+			}
+			if len(it.AcceptanceCriteria) != 2 || it.AcceptanceCriteria[0].Text != "Returns 200 on valid login" {
+				t.Fatalf("expected 2 acceptance criteria preserved, got %+v", it.AcceptanceCriteria)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("created issue not found")
+	}
 }

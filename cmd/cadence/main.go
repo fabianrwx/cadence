@@ -297,12 +297,13 @@ func runServe(args []string) error {
 		return err
 	}
 	srv, err := api.NewServer(ctx, svc, spaFS, api.Config{
-		AuthMode:     api.AuthMode(*authMode),
-		CookieSecure: *cookieSecure,
-		TrustProxy:   *trustProxy,
-		Runs:         runMgr,
-		Reconciler:   rec,
-		Orchestrator: orch,
+		AuthMode:        api.AuthMode(*authMode),
+		CookieSecure:    *cookieSecure,
+		TrustProxy:      *trustProxy,
+		LoopbackBaseURL: baseURL,
+		Runs:            runMgr,
+		Reconciler:      rec,
+		Orchestrator:    orch,
 		Previews:     prevMgr,
 		Broker:       credBroker,
 	})

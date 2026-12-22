@@ -89,6 +89,7 @@ func ScrubbedEnv(extra ...string) []string {
 		"PATH=", "HOME=", "USER=", "SHELL=", "LANG=", "LC_", "TMPDIR=", "XDG_",
 		"GOPATH=", "GOCACHE=", "GOMODCACHE=", "GOROOT=",
 		"MISE_", "CARGO_", "RUSTUP_", "UV_", "NPM_CONFIG_", "npm_config_", "NODE_",
+		"GIT_AUTHOR_", "GIT_COMMITTER_",
 		"ANTHROPIC_", "CLAUDE_", "GEMINI_", "GOOGLE_", "AGY_", "OPENAI_", "CODEX_",
 		"HTTPS_PROXY=", "HTTP_PROXY=", "NO_PROXY=", "SSL_CERT_",
 	}

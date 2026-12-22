@@ -36,10 +36,20 @@ type Orchestrator struct {
 	runs         *runner.Manager
 	execRunner   runner.Runner
 	baseAPIURL   string
+	ensureMCP    func(ctx context.Context, projKey string) error
 	stallTimeout time.Duration
 
 	mu          sync.Mutex
 	decomposing map[string]bool // epicID -> active decomposition guard
+}
+
+// SetEnsureMCPHook registers an optional callback that auto-provisions the
+// project's initial .mcp.json before Lead Architect runs when no API token
+// exists yet (never rotating an already-configured token).
+func (o *Orchestrator) SetEnsureMCPHook(fn func(ctx context.Context, projKey string) error) {
+	o.mu.Lock()
+	o.ensureMCP = fn
+	o.mu.Unlock()
 }
 
 func New(st *store.Store, bus *events.Bus, runs *runner.Manager, execRunner runner.Runner, baseAPIURL string) *Orchestrator {
@@ -613,12 +623,25 @@ func (o *Orchestrator) DecomposeEpic(ctx context.Context, projKeyOrID, epicID st
 		b.WriteString("\n")
 	}
 	b.WriteString("Instructions:\n")
-	b.WriteString("1. Call `cadence_create_issue` with epic_id=" + ep.ID + " for each story (set explicit discipline, priority, story_points, and clear acceptance criteria).\n")
+	b.WriteString("1. Call `cadence_create_issue` with epic_id=" + ep.ID + " for each story (set explicit discipline, priority, story_points, and clear acceptance_criteria).\n")
 	b.WriteString("2. Call `cadence_add_dependency` for any prerequisite edges between stories.\n")
 	b.WriteString("3. Keep each story small and single-area whenever possible.\n")
+	b.WriteString("4. If MCP tools are not loaded in your CLI, invoke them via: `curl -sf -X POST \"$CADENCE_MCP_URL\" -H \"Authorization: Bearer $CADENCE_MCP_TOKEN\" -H \"Content-Type: application/json\" -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cadence_create_issue\",\"arguments\":{...}}}'`.\n")
 
-	var mcpCfg string
-	if proj.RootDir != "" {
+	o.mu.Lock()
+	ensureMCP := o.ensureMCP
+	o.mu.Unlock()
+	if ensureMCP != nil {
+		if mErr := ensureMCP(ctx, proj.Key); mErr != nil {
+			log.Printf("orchestrator: ensure MCP config for %s warning: %v", proj.Key, mErr)
+		}
+	}
+
+	var mcpCfg, toolsBinDir string
+	var extraBinDirs, extraEnv []string
+	if o.runs != nil {
+		mcpCfg, toolsBinDir, extraBinDirs, extraEnv = o.runs.PrepareRunEnv(ctx, proj, *lead, proj.RootDir, o.baseAPIURL)
+	} else if proj.RootDir != "" {
 		if _, err := os.Stat(filepath.Join(proj.RootDir, ".mcp.json")); err == nil {
 			mcpCfg = filepath.Join(proj.RootDir, ".mcp.json")
 		}
@@ -635,6 +658,9 @@ func (o *Orchestrator) DecomposeEpic(ctx context.Context, projKeyOrID, epicID st
 		WorkDir:       proj.RootDir,
 		Prompt:        b.String(),
 		MCPConfigPath: mcpCfg,
+		ToolsBinDir:   toolsBinDir,
+		ExtraBinDirs:  extraBinDirs,
+		ExtraEnv:      extraEnv,
 		Timeout:       10 * time.Minute,
 	})
 	if err != nil {
@@ -642,6 +668,7 @@ func (o *Orchestrator) DecomposeEpic(ctx context.Context, projKeyOrID, epicID st
 		return "", err
 	}
 
+	log.Printf("orchestrator: epic decomposition started for %s/%s via %s (%s)", proj.Key, ep.Key, lead.Name, lead.Provider)
 	o.bus.Publish(events.Event{
 		Type:      "epic.decompose.started",
 		ProjectID: proj.ID,
@@ -651,15 +678,27 @@ func (o *Orchestrator) DecomposeEpic(ctx context.Context, projKeyOrID, epicID st
 
 	go func() {
 		defer o.clearDecomposing(ep.ID)
-		for range handle.Events() {
-			// Drain stream until completion.
+		var lastErr string
+		for ev := range handle.Events() {
+			if ev.Kind == "error" && strings.TrimSpace(ev.Text) != "" {
+				lastErr = strings.TrimSpace(ev.Text)
+			}
 		}
 		res := handle.Wait()
+		errMsg := strings.TrimSpace(res.ErrorSummary)
+		if errMsg == "" && res.ExitCode != 0 {
+			errMsg = lastErr
+		}
+		if res.ExitCode != 0 || errMsg != "" {
+			log.Printf("orchestrator: epic decomposition finished for %s/%s with exit=%d err=%s", proj.Key, ep.Key, res.ExitCode, errMsg)
+		} else {
+			log.Printf("orchestrator: epic decomposition finished cleanly for %s/%s", proj.Key, ep.Key)
+		}
 		o.bus.Publish(events.Event{
 			Type:      "epic.decompose.finished",
 			ProjectID: proj.ID,
 			EntityID:  ep.ID,
-			Payload:   map[string]any{"epic_key": ep.Key, "exit_code": res.ExitCode, "error": res.ErrorSummary},
+			Payload:   map[string]any{"epic_key": ep.Key, "agent": lead.Name, "exit_code": res.ExitCode, "error": errMsg},
 		})
 	}()
 
@@ -729,6 +768,15 @@ func (o *Orchestrator) RefineIssueSpec(ctx context.Context, projKeyOrID, issueKe
 			"5. Post a brief summary comment via `cadence_post_comment` explaining the refined scope.\n",
 		iss.Key,
 	)
+
+	o.mu.Lock()
+	ensureMCP := o.ensureMCP
+	o.mu.Unlock()
+	if ensureMCP != nil {
+		if mErr := ensureMCP(ctx, proj.Key); mErr != nil {
+			log.Printf("orchestrator: ensure MCP config for %s warning: %v", proj.Key, mErr)
+		}
+	}
 
 	workDir := strings.TrimSpace(proj.RootDir)
 	if _, err := o.runs.Dispatch(ctx, runner.DispatchInput{
