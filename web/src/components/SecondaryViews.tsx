@@ -2,14 +2,17 @@ import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
+  ArrowRight,
   Bell,
   Bot,
   CheckCircle2,
+  Eye,
   FolderGit2,
   GitMerge,
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -53,51 +56,175 @@ export function InboxView({
           <p className="text-xs text-[var(--text-muted)]">No blocked agents, escalations, or pending human approvals.</p>
         </div>
       ) : (
-        <div className="space-y-2.5">
+        <div className="space-y-3">
           {items.map((iss) => {
             const ag = iss.assigned_agent_id ? agentMap.get(iss.assigned_agent_id) : undefined
+            const isMergeFailed = iss.merge_state === 'failed'
+            const isEscalated = !isMergeFailed && iss.status === 'escalated'
+            const isReadyForMerge =
+              !isMergeFailed &&
+              !isEscalated &&
+              (iss.status === 'approved' || iss.status === 'in_review')
+
+            const category = isMergeFailed
+              ? { label: 'Merge Failed', cls: 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300' }
+              : isEscalated
+                ? { label: 'Escalated / Blocked', cls: 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300' }
+                : isReadyForMerge
+                  ? { label: 'Ready for Merge', cls: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300' }
+                  : { label: 'Attention Requested', cls: 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300' }
+
             return (
               <div
                 key={iss.id}
                 onClick={() => onSelectIssue(iss.key)}
-                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-[var(--brand)] p-4 flex items-center justify-between gap-4 cursor-pointer transition"
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-[var(--brand)] p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 cursor-pointer transition"
               >
-                <div className="space-y-1 min-w-0">
-                  <div className="flex items-center gap-2">
+                <div className="space-y-1.5 min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
                     <IssueTypeIcon type={iss.issue_type} />
                     <span className="font-mono text-xs font-bold text-[var(--text-muted)]">{iss.key}</span>
                     <StatusLozenge status={iss.status} />
                     <MergeBadge state={iss.merge_state} sha={iss.merged_sha} />
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${category.cls}`}>
+                      {category.label}
+                    </span>
                   </div>
-                  <div className="text-sm font-semibold text-[var(--text-primary)] truncate">{iss.title}</div>
+                  <div className="text-sm font-semibold text-[var(--text-primary)]">{iss.title}</div>
                   {iss.human_reason && (
-                    <div className="inline-flex items-center gap-1.5 text-xs text-amber-700 dark:text-amber-300">
-                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                      {iss.human_reason}
+                    <div className="flex items-start gap-1.5 text-xs text-amber-800 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-900/60 rounded px-2.5 py-2 leading-relaxed">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span className="break-words">{iss.human_reason}</span>
                     </div>
                   )}
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
+                <div className="flex flex-wrap items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
                   <AgentAvatar agent={ag} size="sm" />
+
+                  {isMergeFailed && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateIssue(iss.key, {
+                            status: 'in_progress',
+                            merge_state: 'none',
+                            needs_human: false,
+                            human_reason: '',
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold bg-[var(--brand)] text-white hover:bg-[var(--brand-hover)]"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Return to Dev
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateIssue(iss.key, {
+                            status: 'approved',
+                            merge_state: 'queued',
+                            needs_human: false,
+                            human_reason: '',
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-semibold border border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
+                      >
+                        <GitMerge className="w-3.5 h-3.5" />
+                        Retry Merge
+                      </button>
+                    </>
+                  )}
+
+                  {isEscalated && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateIssue(iss.key, {
+                            status: 'todo',
+                            merge_state: 'none',
+                            needs_human: false,
+                            human_reason: '',
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold bg-[var(--brand)] text-white hover:bg-[var(--brand-hover)]"
+                      >
+                        <ArrowRight className="w-3.5 h-3.5" />
+                        Move to To Do
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateIssue(iss.key, {
+                            status: 'in_progress',
+                            merge_state: 'none',
+                            needs_human: false,
+                            human_reason: '',
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Return to Dev
+                      </button>
+                    </>
+                  )}
+
+                  {isReadyForMerge && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateIssue(iss.key, {
+                            status: 'approved',
+                            merge_state: 'queued',
+                            needs_human: false,
+                            human_reason: '',
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700"
+                      >
+                        <GitMerge className="w-3.5 h-3.5" />
+                        Approve &amp; Queue Merge
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateIssue(iss.key, {
+                            status: 'in_progress',
+                            merge_state: 'none',
+                            needs_human: false,
+                            human_reason: '',
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Return to Dev
+                      </button>
+                    </>
+                  )}
+
+                  {!isMergeFailed && !isEscalated && !isReadyForMerge && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateIssue(iss.key, { needs_human: false, human_reason: '' })}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      Dismiss Alert
+                    </button>
+                  )}
+
                   <button
-                    onClick={() =>
-                      onUpdateIssue(iss.key, {
-                        status: 'approved',
-                        merge_state: 'queued',
-                        needs_human: false,
-                        human_reason: '',
-                      })
-                    }
-                    className="px-3 py-1.5 rounded text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700"
+                    type="button"
+                    onClick={() => onSelectIssue(iss.key)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-medium border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
                   >
-                    Approve & Queue Merge
-                  </button>
-                  <button
-                    onClick={() => onUpdateIssue(iss.key, { needs_human: false, human_reason: '' })}
-                    className="px-2.5 py-1.5 rounded text-xs font-medium border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)]"
-                  >
-                    Dismiss
+                    <Eye className="w-3.5 h-3.5" />
+                    Inspect
                   </button>
                 </div>
               </div>
