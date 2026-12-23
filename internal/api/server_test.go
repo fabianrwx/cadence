@@ -632,6 +632,8 @@ func TestLoopbackMCPConfigAndReverseProxyEndpoints(t *testing.T) {
 	defer func() { _ = st.Close() }()
 	key, _ := secret.DeriveKey("loopback-mcp-test")
 	svc := service.New(st, events.NewBus(), key)
+	toolsDir := filepath.Join(t.TempDir(), "tools")
+	svc.SetToolsDir(toolsDir)
 
 	srv, err := NewServer(ctx, svc, fstest.MapFS{"index.html": {Data: []byte("ok")}}, Config{
 		AuthMode:        AuthLocal,
@@ -695,5 +697,34 @@ func TestLoopbackMCPConfigAndReverseProxyEndpoints(t *testing.T) {
 	legacyMCP, _ := os.ReadFile(filepath.Join(legacyRepo, ".mcp.json"))
 	if !strings.Contains(string(legacyMCP), `"cadence"`) || !strings.Contains(string(legacyMCP), "http://127.0.0.1:8080/mcp") {
 		t.Fatalf("expected cadence server reconciled into repo with foreign .mcp.json, got: %s", string(legacyMCP))
+	}
+
+	// 4. A Git-tracked .mcp.json MUST NOT be dirtied; Cadence writes its isolated MCP config outside the repo!
+	trackedRepo := t.TempDir()
+	_, _ = vcs.RunGit(ctx, trackedRepo, "init", "-b", "main")
+	origTracked := `{"mcpServers":{"shepherd":{"command":"shepherd-mcp"}}}`
+	if err := os.WriteFile(filepath.Join(trackedRepo, ".mcp.json"), []byte(origTracked), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = vcs.RunGit(ctx, trackedRepo, "add", ".mcp.json")
+	_, _ = vcs.RunGit(ctx, trackedRepo, "commit", "-m", "commit legacy mcp")
+
+	createTracked := httptest.NewRequest(http.MethodPost, "http://cadence.example.com/api/projects", strings.NewReader(
+		`{"key":"TRK","name":"Tracked MCP","root_dir":`+strconv.Quote(trackedRepo)+`}`,
+	))
+	createTracked.Header.Set("Content-Type", "application/json")
+	createTrackedRec := httptest.NewRecorder()
+	srv.ServeHTTP(createTrackedRec, createTracked)
+	if createTrackedRec.Code != http.StatusCreated {
+		t.Fatalf("POST tracked project failed: %d %s", createTrackedRec.Code, createTrackedRec.Body.String())
+	}
+	gotTracked, _ := os.ReadFile(filepath.Join(trackedRepo, ".mcp.json"))
+	if string(gotTracked) != origTracked {
+		t.Fatalf("expected Git-tracked .mcp.json untouched, got: %s", string(gotTracked))
+	}
+	isoPath := filepath.Join(filepath.Dir(toolsDir), "mcp", "TRK.mcp.json")
+	isoRaw, err := os.ReadFile(isoPath)
+	if err != nil || !strings.Contains(string(isoRaw), `"cadence"`) || strings.Contains(string(isoRaw), `"shepherd"`) {
+		t.Fatalf("expected isolated Cadence-only MCP config at %s, got %s err=%v", isoPath, string(isoRaw), err)
 	}
 }

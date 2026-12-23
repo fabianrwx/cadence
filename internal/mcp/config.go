@@ -31,9 +31,16 @@ func CadenceCommand() string {
 
 // ReconcileProjectMCPConfig atomically updates the "cadence" entry in
 // <rootDir>/.mcp.json while preserving all foreign MCP servers and top-level
-// JSON keys, and adds .mcp.json to .git/info/exclude.
+// JSON keys, and adds .mcp.json to .git/info/exclude. If <rootDir>/.mcp.json
+// is already tracked by Git (e.g. a cloned repo with a committed legacy config),
+// it is left untouched so `git status` stays clean (headless runs always load
+// Cadence's isolated MCP config outside the repo).
 func ReconcileProjectMCPConfig(ctx context.Context, rootDir, baseURL, token string) error {
 	if strings.TrimSpace(rootDir) == "" || strings.TrimSpace(baseURL) == "" {
+		return nil
+	}
+	if _, err := vcs.RunGit(ctx, rootDir, "ls-files", "--error-unmatch", ".mcp.json"); err == nil {
+		// Tracked in Git: do not dirty the user's working tree.
 		return nil
 	}
 	cfgPath := filepath.Join(rootDir, ".mcp.json")
@@ -114,6 +121,24 @@ func HasCadenceServer(raw []byte) bool {
 	return hasURL && hasToken
 }
 
+// IsolatedMCPConfigPath returns the deterministic path for a project's
+// Cadence-only MCP config stored outside the git repository.
+func IsolatedMCPConfigPath(dir, projectKey string) string {
+	if strings.TrimSpace(dir) == "" {
+		return ""
+	}
+	safeKey := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, projectKey)
+	if safeKey == "" {
+		safeKey = "project"
+	}
+	return filepath.Join(dir, safeKey+".mcp.json")
+}
+
 // WriteIsolatedCadenceMCPConfig writes a Cadence-only MCP config JSON file
 // outside the repository (mode 0600, atomic rename) so headless agent runs
 // using --strict-mcp-config never accidentally invoke legacy/foreign MCP
@@ -125,16 +150,7 @@ func WriteIsolatedCadenceMCPConfig(dir, projectKey, endpoint, token string) (str
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	safeKey := strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			return r
-		}
-		return '_'
-	}, projectKey)
-	if safeKey == "" {
-		safeKey = "project"
-	}
-	cfgPath := filepath.Join(dir, safeKey+".mcp.json")
+	cfgPath := IsolatedMCPConfigPath(dir, projectKey)
 	doc := map[string]any{
 		"mcpServers": map[string]any{
 			"cadence": map[string]any{

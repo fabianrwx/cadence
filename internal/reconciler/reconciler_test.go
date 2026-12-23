@@ -117,6 +117,11 @@ func TestReconcilerEndToEndMergeQueueAndOutcomeRecording(t *testing.T) {
 		t.Fatalf("expected epic status integrating, got %+v", epics)
 	}
 
+	// Verify story branch merged into epic was cleaned up (even though HEAD is still on main!).
+	if _, err := vcs.RunGit(ctx, repo, "rev-parse", "--verify", "refs/heads/"+iss.BranchName); err == nil {
+		t.Fatalf("expected merged story branch %q to be deleted", iss.BranchName)
+	}
+
 	// Merge consolidated Epic branch into main cleanly via .worktrees/_integration!
 	mergedSHA, err := rec.MergeEpicToDefault(ctx, proj, epics[0])
 	if err != nil || mergedSHA == "" {
@@ -126,11 +131,22 @@ func TestReconcilerEndToEndMergeQueueAndOutcomeRecording(t *testing.T) {
 	if err != nil || mainHead != mergedSHA {
 		t.Fatalf("expected main ref %q to match mergedSHA %q, err=%v", mainHead, mergedSHA, err)
 	}
+	// Primary checkout was cleanly on main -> working tree MUST be fast-forwarded with clean git status!
+	if _, statErr := os.Stat(filepath.Join(repo, "web", "components", "Card.tsx")); statErr != nil {
+		t.Fatalf("expected merged file synced into clean primary main checkout: %v", statErr)
+	}
+	if dirty, dErr := vcs.HasTrackedChanges(ctx, repo); dErr != nil || dirty {
+		t.Fatalf("expected clean git status in primary checkout after epic merge, dirty=%v err=%v", dirty, dErr)
+	}
+	// Merged epic branch should also be cleaned up automatically.
+	if _, err := vcs.RunGit(ctx, repo, "rev-parse", "--verify", "refs/heads/"+ep.IntegrationBranch); err == nil {
+		t.Fatalf("expected merged epic branch %q to be deleted", ep.IntegrationBranch)
+	}
 	epicsAfter, _ := st.ListEpics(ctx, proj.ID, proj.Key)
 	if len(epicsAfter) != 1 || epicsAfter[0].Status != "merged" || epicsAfter[0].PRState != "merged" {
 		t.Fatalf("expected epic status=merged pr_state=merged, got %+v", epicsAfter)
 	}
-	// Calling MergeEpicToDefault again is idempotent (already integrated).
+	// Calling MergeEpicToDefault again is idempotent (even after epic branch cleanup).
 	mergedSHA2, err := rec.MergeEpicToDefault(ctx, proj, epicsAfter[0])
 	if err != nil || mergedSHA2 != mergedSHA {
 		t.Fatalf("expected idempotent second MergeEpicToDefault, got sha=%q err=%v", mergedSHA2, err)

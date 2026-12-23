@@ -427,15 +427,26 @@ func (m *Manager) PrepareRunEnv(ctx context.Context, proj store.Project, ag stor
 	m.mu.Unlock()
 
 	var mcpURL, mcpToken string
-	if proj.RootDir != "" {
+	mcpDir := filepath.Join(os.TempDir(), "cadence-mcp")
+	if toolsDir != "" {
+		mcpDir = filepath.Join(filepath.Dir(toolsDir), "mcp")
+	}
+	isoPath := mcp.IsolatedMCPConfigPath(mcpDir, proj.Key)
+	// Prefer Cadence's isolated MCP config outside the repo (works cleanly even
+	// when the repo tracks a legacy .mcp.json in Git that we refuse to dirty).
+	if isoPath != "" {
+		if raw, err := os.ReadFile(isoPath); err == nil {
+			mcpURL, mcpToken = extractCadenceMCPFromConfig(raw)
+			if mcpURL != "" && mcpToken != "" {
+				mcpCfg = isoPath
+			}
+		}
+	}
+	if (mcpURL == "" || mcpToken == "") && proj.RootDir != "" {
 		candidate := filepath.Join(proj.RootDir, ".mcp.json")
 		if raw, err := os.ReadFile(candidate); err == nil {
 			mcpURL, mcpToken = extractCadenceMCPFromConfig(raw)
 			if mcpURL != "" && mcpToken != "" {
-				mcpDir := filepath.Join(os.TempDir(), "cadence-mcp")
-				if toolsDir != "" {
-					mcpDir = filepath.Join(filepath.Dir(toolsDir), "mcp")
-				}
 				if isolated, wErr := mcp.WriteIsolatedCadenceMCPConfig(mcpDir, proj.Key, mcpURL, mcpToken); wErr == nil && isolated != "" {
 					mcpCfg = isolated
 				} else {

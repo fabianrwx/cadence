@@ -205,6 +205,17 @@ func MergeInIntegrationWorktree(
 		return "", fmt.Errorf("vcs: resolve pre-merge sha for %s: %w", targetBranch, err)
 	}
 
+	// Snapshot whether the primary checkout is cleanly sitting on targetBranch
+	// BEFORE advancing refs/heads/<targetBranch>. Only if it is both on
+	// targetBranch and 100% clean will we fast-forward its working tree below.
+	primaryBranch, _ := CurrentBranch(ctx, repoDir)
+	primaryDirty := true
+	if primaryBranch == targetBranch {
+		if d, dErr := HasTrackedChanges(ctx, repoDir); dErr == nil {
+			primaryDirty = d
+		}
+	}
+
 	if commitMsg == "" {
 		commitMsg = fmt.Sprintf("Merge branch %q into %s", branchName, targetBranch)
 	}
@@ -231,21 +242,61 @@ func MergeInIntegrationWorktree(
 		_, _ = RunGit(ctx, intDir, "reset", "--hard", preSHA)
 		return "", fmt.Errorf("vcs: atomic update-ref %s: %w", targetBranch, err)
 	}
+
+	// If the primary checkout was cleanly sitting on targetBranch, safely
+	// fast-forward its index + working tree via `git read-tree -u -m` (which
+	// refuses to overwrite any concurrently modified or colliding file) so
+	// `git status` is immediately clean and never tricks the user into reverting
+	// the merge!
+	if primaryBranch == targetBranch && !primaryDirty {
+		_, _ = RunGit(ctx, repoDir, "read-tree", "-u", "-m", preSHA, candidateSHA)
+	}
+
 	return candidateSHA, nil
 }
 
-// CleanupStoryWorktree removes a story's linked worktree (only if clean) and deletes its branch.
-func CleanupStoryWorktree(ctx context.Context, repoDir, worktreePath, branchName string) error {
-	if worktreePath != "" {
-		if _, err := os.Stat(worktreePath); err == nil {
-			dirty, err := HasTrackedChanges(ctx, worktreePath)
+// CleanupStoryWorktree removes a story's linked worktree (only if clean) and
+// deletes its branch once verified merged into targetBranch (works for both
+// default branches and epic integration branches, even when HEAD is elsewhere).
+func CleanupStoryWorktree(ctx context.Context, repoDir, worktreePath, branchName, targetBranch string) error {
+	removeCleanWT := func(wt string) {
+		if wt == "" {
+			return
+		}
+		if _, err := os.Stat(wt); err == nil {
+			dirty, err := HasTrackedChanges(ctx, wt)
 			if err == nil && !dirty {
-				_, _ = RunGit(ctx, repoDir, "worktree", "remove", worktreePath)
+				_, _ = RunGit(ctx, repoDir, "worktree", "remove", wt)
 			}
 		}
 	}
+	removeCleanWT(worktreePath)
 	if branchName != "" {
-		_, _ = RunGit(ctx, repoDir, "branch", "-d", branchName)
+		// Also clean up any clean linked worktree still holding branchName
+		// (never touching repoDir itself or .worktrees/_integration).
+		if wts, err := ListWorktrees(ctx, repoDir); err == nil {
+			repoAbs, _ := filepath.Abs(repoDir)
+			intAbs, _ := filepath.Abs(IntegrationWorktreePath(repoDir))
+			for _, wt := range wts {
+				if wt.Branch != branchName {
+					continue
+				}
+				wtAbs, _ := filepath.Abs(wt.Path)
+				if wtAbs == repoAbs || wtAbs == intAbs {
+					continue
+				}
+				removeCleanWT(wt.Path)
+			}
+		}
+		// Never delete the currently checked-out branch in repoDir.
+		if cur, err := CurrentBranch(ctx, repoDir); err == nil && cur == branchName {
+			return nil
+		}
+		if targetBranch != "" && BranchIsMerged(ctx, repoDir, branchName, targetBranch) {
+			_, _ = RunGit(ctx, repoDir, "branch", "-D", branchName)
+		} else {
+			_, _ = RunGit(ctx, repoDir, "branch", "-d", branchName)
+		}
 	}
 	return nil
 }

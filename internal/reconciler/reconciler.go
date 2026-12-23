@@ -288,7 +288,7 @@ func (r *Reconciler) executeMerge(ctx context.Context, proj store.Project, iss s
 	r.recordOutcome(ctx, proj, updated, "done")
 
 	// Safely clean up clean worktree and merged branch.
-	_ = vcs.CleanupStoryWorktree(ctx, proj.RootDir, iss.WorktreePath, iss.BranchName)
+	_ = vcs.CleanupStoryWorktree(ctx, proj.RootDir, iss.WorktreePath, iss.BranchName, targetBranch)
 
 	r.bus.Publish(events.Event{Type: "issue.updated", ProjectID: proj.ID, EntityID: updated.ID, Payload: updated})
 	r.bus.Publish(events.Event{Type: "merge.progress", ProjectID: proj.ID, EntityID: updated.ID, Payload: updated})
@@ -448,6 +448,12 @@ func (r *Reconciler) MergeEpicToDefault(ctx context.Context, proj store.Project,
 	pm.Lock()
 	defer pm.Unlock()
 
+	if ep.Status == "merged" {
+		if sha, shaErr := vcs.RunGit(ctx, proj.RootDir, "rev-parse", "refs/heads/"+target); shaErr == nil {
+			return strings.TrimSpace(sha), nil
+		}
+	}
+
 	if _, err := vcs.RunGit(ctx, proj.RootDir, "rev-parse", "--verify", "refs/heads/"+ep.IntegrationBranch); err != nil {
 		return "", fmt.Errorf("reconciler: integration branch %q does not exist locally", ep.IntegrationBranch)
 	}
@@ -477,6 +483,10 @@ func (r *Reconciler) MergeEpicToDefault(ctx context.Context, proj store.Project,
 		}
 		mergedSHA = sha
 	}
+
+	// Safely remove the merged epic integration branch (only after verified merged
+	// into target and never if currently checked out in proj.RootDir).
+	_ = vcs.CleanupStoryWorktree(ctx, proj.RootDir, "", ep.IntegrationBranch, target)
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if err := r.store.UpdateEpicIntegration(ctx, proj.ID, ep.ID, "merged", ep.PRNumber, ep.PRURL, "merged", now, ""); err != nil {

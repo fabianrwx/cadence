@@ -1667,9 +1667,16 @@ func (s *Server) publicBaseURL(r *http.Request) string {
 	return fmt.Sprintf("%s://%s", scheme, r.Host)
 }
 
+func (s *Server) isolatedMCPDir() string {
+	if td := strings.TrimSpace(s.svc.ToolsDir()); td != "" {
+		return filepath.Join(filepath.Dir(td), "mcp")
+	}
+	return filepath.Join(os.TempDir(), "cadence-mcp")
+}
+
 // ensureProjectMCPConfig auto-provisions the initial project MCP token and
-// <RootDir>/.mcp.json when a project has a local/cloned repo and no MCP token
-// has been generated yet (never rotating an existing user-configured token).
+// Cadence MCP configs (isolated outside the repo so tracked .mcp.json files
+// are never dirtied, plus <RootDir>/.mcp.json when untracked).
 func (s *Server) ensureProjectMCPConfig(ctx context.Context, projKey, baseURL string) error {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if baseURL == "" {
@@ -1682,6 +1689,12 @@ func (s *Server) ensureProjectMCPConfig(ctx context.Context, projKey, baseURL st
 	if info, statErr := os.Stat(proj.RootDir); statErr != nil || !info.IsDir() {
 		return nil
 	}
+	isoPath := mcp.IsolatedMCPConfigPath(s.isolatedMCPDir(), proj.Key)
+	if isoPath != "" {
+		if raw, readErr := os.ReadFile(isoPath); readErr == nil && mcp.HasCadenceServer(raw) {
+			return nil
+		}
+	}
 	if raw, readErr := os.ReadFile(filepath.Join(proj.RootDir, ".mcp.json")); readErr == nil && mcp.HasCadenceServer(raw) {
 		return nil
 	}
@@ -1689,6 +1702,7 @@ func (s *Server) ensureProjectMCPConfig(ctx context.Context, projKey, baseURL st
 	if err != nil {
 		return err
 	}
+	_, _ = mcp.WriteIsolatedCadenceMCPConfig(s.isolatedMCPDir(), proj.Key, baseURL+"/mcp", rawTok)
 	return mcp.ReconcileProjectMCPConfig(ctx, proj.RootDir, baseURL, rawTok)
 }
 
@@ -1750,6 +1764,9 @@ func (s *Server) handleRotateMCPToken(w http.ResponseWriter, r *http.Request) {
 	internalURL := s.loopbackBaseURL(r)
 	publicURL := s.publicBaseURL(r)
 	reconciled := false
+	if _, isoErr := mcp.WriteIsolatedCadenceMCPConfig(s.isolatedMCPDir(), proj.Key, internalURL+"/mcp", rawTok); isoErr == nil {
+		reconciled = true
+	}
 	if proj.RootDir != "" {
 		if err := mcp.ReconcileProjectMCPConfig(r.Context(), proj.RootDir, internalURL, rawTok); err == nil {
 			reconciled = true
