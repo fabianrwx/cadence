@@ -74,6 +74,7 @@ type Orchestrator struct {
 	stallTimeout time.Duration
 
 	mu              sync.Mutex
+	preQARunning    map[string]bool               // issueID -> active Pre-QA gate guard
 	decomposing     map[string]bool               // epicID -> active decomposition guard
 	decomposeRuns   map[string]*EpicDecomposeRun  // epicID -> live/recent run snapshot
 	decomposeHandle map[string]runner.RunHandle   // epicID -> active handle for cancellation
@@ -100,6 +101,7 @@ func New(st *store.Store, bus *events.Bus, runs *runner.Manager, execRunner runn
 		execRunner:      execRunner,
 		baseAPIURL:      strings.TrimRight(baseAPIURL, "/"),
 		stallTimeout:    15 * time.Minute,
+		preQARunning:    make(map[string]bool),
 		decomposing:     make(map[string]bool),
 		decomposeRuns:   make(map[string]*EpicDecomposeRun),
 		decomposeHandle: make(map[string]runner.RunHandle),
@@ -274,6 +276,21 @@ func (o *Orchestrator) dispatchQAReviewer(ctx context.Context, proj store.Projec
 		return
 	}
 
+	// Deduplicate overlapping issue.updated + run.finished triggers so Pre-QA
+	// tests and reviewer dispatch never run twice concurrently for the same issue.
+	o.mu.Lock()
+	if o.preQARunning[iss.ID] {
+		o.mu.Unlock()
+		return
+	}
+	o.preQARunning[iss.ID] = true
+	o.mu.Unlock()
+	defer func() {
+		o.mu.Lock()
+		delete(o.preQARunning, iss.ID)
+		o.mu.Unlock()
+	}()
+
 	// Deterministic Pre-QA Verification Gate: run build/test checks inside the
 	// worktree BEFORE burning an expensive QA Reviewer LLM run.
 	preQANote := ""
@@ -327,7 +344,7 @@ func (o *Orchestrator) dispatchQAReviewer(ctx context.Context, proj store.Projec
 			if ac.Done {
 				mark = "[x]"
 			}
-			fmt.Fprintf(&b, "- %s %s\n", mark, ac.Text)
+			fmt.Fprintf(&b, "- %s (%s) %s\n", mark, ac.ID, ac.Text)
 		}
 		b.WriteString("\n")
 	}
@@ -342,8 +359,8 @@ func (o *Orchestrator) dispatchQAReviewer(ctx context.Context, proj store.Projec
 		"1. Inspect the diff against %s and verify every acceptance criterion and policy requirement.\n"+
 			"2. Run the automated test suite (%s).\n"+
 			"3. Call Cadence MCP tool `cadence_submit_qa_verdict` with issue_key=%s, reviewer_handle=%s, "+
-			"and verdict=PASS (if verified) or verdict=CHANGES_REQUESTED (with concrete file-and-line feedback). "+
-			"If MCP tools are not loaded in your CLI, submit via: `curl -sf -X POST \"$CADENCE_MCP_URL\" -H \"Authorization: Bearer $CADENCE_MCP_TOKEN\" -H \"Content-Type: application/json\" -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cadence_submit_qa_verdict\",\"arguments\":{\"issue_key\":\"%s\",\"reviewer_handle\":\"%s\",\"verdict\":\"PASS\",\"notes\":\"<details>\"}}}'`.",
+			"verdict=PASS (all criteria are automatically checked off) or verdict=CHANGES_REQUESTED (pass `verified_criteria` with IDs of any passing criteria and concrete file-and-line `feedback` for failing ones). "+
+			"If MCP tools are not loaded in your CLI, submit via: `curl -sf -X POST \"$CADENCE_MCP_URL\" -H \"Authorization: Bearer $CADENCE_MCP_TOKEN\" -H \"Content-Type: application/json\" -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cadence_submit_qa_verdict\",\"arguments\":{\"issue_key\":\"%s\",\"reviewer_handle\":\"%s\",\"verdict\":\"PASS\",\"feedback\":\"<details>\"}}}'`.",
 		proj.DefaultBranch, nonEmptyOr(proj.TestCommand, "project tests"),
 		iss.Key, reviewer.Handle, iss.Key, reviewer.Handle,
 	)

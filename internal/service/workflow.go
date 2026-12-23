@@ -173,9 +173,9 @@ func (s *Service) SubmitForReview(ctx context.Context, projKeyOrID, issueKeyOrID
 
 // SubmitQAVerdict enforces independent verification (developers / the assigned
 // implementer cannot self-approve) and Approval != Completion:
-//   - PASS -> status=approved (+ merge_state=queued or needs_human=true)
-//   - CHANGES_REQUESTED -> increments review_rounds, returns to in_progress or escalates at cap.
-func (s *Service) SubmitQAVerdict(ctx context.Context, projKeyOrID, issueKeyOrID, reviewerHandle, verdict, feedback string) (store.Issue, error) {
+//   - PASS -> status=approved (+ merge_state=queued or needs_human=true) and marks verified acceptance criteria done
+//   - CHANGES_REQUESTED -> increments review_rounds, updates any verified criteria, and returns to in_progress or escalates at cap.
+func (s *Service) SubmitQAVerdict(ctx context.Context, projKeyOrID, issueKeyOrID, reviewerHandle, verdict, feedback string, verifiedCriteriaIDs ...string) (store.Issue, error) {
 	proj, err := s.store.GetProjectByKeyOrID(ctx, projKeyOrID)
 	if err != nil {
 		return store.Issue{}, err
@@ -199,6 +199,13 @@ func (s *Service) SubmitQAVerdict(ctx context.Context, projKeyOrID, issueKeyOrID
 		return store.Issue{}, fmt.Errorf("%w: implementer @%s cannot self-approve their own issue", ErrForbidden, ag.Handle)
 	}
 
+	verifiedSet := make(map[string]bool, len(verifiedCriteriaIDs))
+	for _, id := range verifiedCriteriaIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			verifiedSet[strings.ToLower(trimmed)] = true
+		}
+	}
+
 	v := strings.ToUpper(strings.TrimSpace(verdict))
 	switch v {
 	case "PASS":
@@ -209,8 +216,22 @@ func (s *Service) SubmitQAVerdict(ctx context.Context, projKeyOrID, issueKeyOrID
 		} else {
 			iss.MergeState = domain.MergeQueued
 		}
+		for i := range iss.AcceptanceCriteria {
+			if len(verifiedSet) == 0 || verifiedSet[strings.ToLower(iss.AcceptanceCriteria[i].ID)] || verifiedSet[strings.ToLower(strings.TrimSpace(iss.AcceptanceCriteria[i].Text))] {
+				iss.AcceptanceCriteria[i].Done = true
+			}
+		}
 	case "CHANGES_REQUESTED":
 		iss.ReviewRounds++
+		if len(verifiedSet) > 0 {
+			for i := range iss.AcceptanceCriteria {
+				if verifiedSet[strings.ToLower(iss.AcceptanceCriteria[i].ID)] || verifiedSet[strings.ToLower(strings.TrimSpace(iss.AcceptanceCriteria[i].Text))] {
+					iss.AcceptanceCriteria[i].Done = true
+				} else {
+					iss.AcceptanceCriteria[i].Done = false
+				}
+			}
+		}
 		if proj.MaxReworkRounds > 0 && iss.ReviewRounds >= proj.MaxReworkRounds {
 			iss.Status = domain.StatusEscalated
 			iss.NeedsHuman = true

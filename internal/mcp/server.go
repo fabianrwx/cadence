@@ -227,7 +227,19 @@ func (s *Server) callTool(ctx context.Context, proj store.Project, name string, 
 		return encode(s.svc.SubmitForReview(ctx, proj.Key, argStr("issue_key"), argStr("agent_handle"), argStr("summary")))
 
 	case "cadence_submit_qa_verdict":
-		return encode(s.svc.SubmitQAVerdict(ctx, proj.Key, argStr("issue_key"), argStr("reviewer_handle"), argStr("verdict"), argStr("feedback")))
+		feedback := argStr("feedback")
+		if feedback == "" {
+			feedback = argStr("notes")
+		}
+		var verified []string
+		if rawV, ok := args["verified_criteria"].([]any); ok {
+			for _, item := range rawV {
+				if str, ok := item.(string); ok && strings.TrimSpace(str) != "" {
+					verified = append(verified, strings.TrimSpace(str))
+				}
+			}
+		}
+		return encode(s.svc.SubmitQAVerdict(ctx, proj.Key, argStr("issue_key"), argStr("reviewer_handle"), argStr("verdict"), feedback, verified...))
 
 	case "cadence_report_blocked":
 		return encode(s.svc.ReportBlocked(ctx, proj.Key, argStr("issue_key"), argStr("agent_handle"), argStr("reason")))
@@ -367,7 +379,13 @@ func toolCatalog() []toolDef {
 		}, "issue_key")},
 		{Name: "cadence_claim_issue", Description: "Atomically claim a backlog/todo issue for an agent handle.", InputSchema: obj(map[string]any{"issue_key": str("Issue key"), "agent_handle": str("Agent handle")}, "issue_key", "agent_handle")},
 		{Name: "cadence_submit_for_review", Description: "Submit an in_progress issue for QA review (rejects empty branches).", InputSchema: obj(map[string]any{"issue_key": str("Issue key"), "agent_handle": str("Agent handle"), "summary": str("Implementation & test summary")}, "issue_key", "agent_handle")},
-		{Name: "cadence_submit_qa_verdict", Description: "Submit independent QA verdict (PASS queues merge; CHANGES_REQUESTED returns to dev or escalates).", InputSchema: obj(map[string]any{"issue_key": str("Issue key"), "reviewer_handle": str("Reviewer handle"), "verdict": str("PASS or CHANGES_REQUESTED"), "feedback": str("Verification notes")}, "issue_key", "reviewer_handle", "verdict")},
+		{Name: "cadence_submit_qa_verdict", Description: "Submit independent QA verdict (PASS checks off acceptance criteria & queues merge; CHANGES_REQUESTED updates partial criteria & returns to dev or escalates).", InputSchema: obj(map[string]any{
+			"issue_key":         str("Issue key"),
+			"reviewer_handle":   str("Reviewer handle"),
+			"verdict":           str("PASS or CHANGES_REQUESTED"),
+			"feedback":          str("Verification notes"),
+			"verified_criteria": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of acceptance criterion IDs verified as passing (all checked automatically on PASS when omitted)"},
+		}, "issue_key", "reviewer_handle", "verdict")},
 		{Name: "cadence_report_blocked", Description: "Escalate an issue requiring human intervention.", InputSchema: obj(map[string]any{"issue_key": str("Issue key"), "agent_handle": str("Agent handle"), "reason": str("Why blocked")}, "issue_key", "reason")},
 		{Name: "cadence_post_comment", Description: "Post a comment or inline diff review note on an issue.", InputSchema: obj(map[string]any{"issue_key": str("Issue key"), "agent_handle": str("Agent handle"), "body": str("Comment markdown"), "file_path": str("Optional diff file path"), "line_number": num("Optional diff line")}, "issue_key", "body")},
 		{Name: "cadence_record_memory", Description: "Persist a durable repository lesson for future agents.", InputSchema: obj(map[string]any{"lesson": str("Actionable lesson"), "category": str("Category"), "file_pattern": str("File/area"), "error_evidence": str("Observed error"), "issue_key": str("Optional source issue key")}, "lesson")},

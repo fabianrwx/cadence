@@ -184,4 +184,48 @@ func TestMCPAuthLifecycleGuardsAndConfigReconcile(t *testing.T) {
 	if !found {
 		t.Fatal("created issue not found")
 	}
+
+	// 8. QA verdict updates acceptance criteria: partial check on CHANGES_REQUESTED, auto-check-all on PASS.
+	acIss, err := svc.CreateIssue(ctx, proj.Key, u.ID, service.CreateIssueInput{
+		Title:  "QA AC check",
+		Status: domain.StatusInReview,
+		AcceptanceCriteria: []store.AcceptanceCriterion{
+			{ID: "ac-1", Text: "Endpoint returns 200"},
+			{ID: "ac-2", Text: "Rejects unauthorized"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Partial verification on CHANGES_REQUESTED checks ac-1 and leaves ac-2 unchecked.
+	if out, isErr := callTool("cadence_submit_qa_verdict", map[string]any{
+		"issue_key":         acIss.Key,
+		"reviewer_handle":   "sora-qa",
+		"verdict":           "CHANGES_REQUESTED",
+		"feedback":          "Missing 401 check on unauthorized requests",
+		"verified_criteria": []string{"ac-1"},
+	}); isErr {
+		t.Fatalf("CHANGES_REQUESTED with verified_criteria failed: %s", out)
+	}
+	mid, err := st.GetIssue(ctx, proj.ID, acIss.ID)
+	if err != nil || !mid.AcceptanceCriteria[0].Done || mid.AcceptanceCriteria[1].Done {
+		t.Fatalf("expected ac-1 done & ac-2 pending after partial QA rejection, got %+v err=%v", mid.AcceptanceCriteria, err)
+	}
+	// Move back to in_review and submit PASS -> all acceptance criteria checked off automatically.
+	mid.Status = domain.StatusInReview
+	if _, err := st.UpdateIssue(ctx, mid, domain.StatusInProgress); err != nil {
+		t.Fatal(err)
+	}
+	if out, isErr := callTool("cadence_submit_qa_verdict", map[string]any{
+		"issue_key":       acIss.Key,
+		"reviewer_handle": "sora-qa",
+		"verdict":         "PASS",
+		"feedback":        "All criteria verified.",
+	}); isErr {
+		t.Fatalf("PASS failed: %s", out)
+	}
+	passed, err := st.GetIssue(ctx, proj.ID, acIss.ID)
+	if err != nil || !passed.AcceptanceCriteria[0].Done || !passed.AcceptanceCriteria[1].Done {
+		t.Fatalf("expected all acceptance criteria checked on PASS, got %+v err=%v", passed.AcceptanceCriteria, err)
+	}
 }
