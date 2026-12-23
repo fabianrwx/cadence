@@ -265,4 +265,24 @@ func TestPasswordChangeResetRoleGuardAndAgentBulkSwitch(t *testing.T) {
 			t.Fatalf("expected all agents switched to gemini, got %+v", a)
 		}
 	}
+
+	// Mismatched built-in provider + cli_command (e.g. gemini + agy) must be rejected cleanly.
+	if _, err := svc.CreateAgent(ctx, proj.Key, CreateAgentInput{
+		Name:       "Bad Bot",
+		Provider:   "gemini",
+		CLICommand: "agy",
+	}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected ErrValidation for mismatched provider/cli_command on create, got %v", err)
+	}
+	badCmd := "agy"
+	if _, err := svc.UpdateAgent(ctx, proj.Key, after[0].ID, UpdateAgentInput{CLICommand: &badCmd}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected ErrValidation for mismatched provider/cli_command on update, got %v", err)
+	}
+	// Switching provider while client still passes old provider's default cli_command auto-syncs cleanly.
+	agyProv := "agy"
+	oldGemCmd := "gemini"
+	synced, err := svc.UpdateAgent(ctx, proj.Key, after[0].ID, UpdateAgentInput{Provider: &agyProv, CLICommand: &oldGemCmd})
+	if err != nil || synced.Provider != "agy" || synced.CLICommand != "agy" {
+		t.Fatalf("expected auto-synced cli_command on provider switch, got %+v err=%v", synced, err)
+	}
 }

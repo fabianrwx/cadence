@@ -1686,14 +1686,25 @@ func (s *Service) CreateAgent(ctx context.Context, projKeyOrID string, in Create
 	if in.Discipline != "" && !domain.ValidDiscipline(in.Discipline) {
 		return store.Agent{}, fmt.Errorf("%w: invalid discipline", ErrValidation)
 	}
+	provider := strings.ToLower(strings.TrimSpace(in.Provider))
+	if provider == "" {
+		provider = "claude"
+	}
+	cliCmd := strings.TrimSpace(in.CLICommand)
+	if cliCmd == "" {
+		cliCmd = defaultCLICommandForProvider(provider)
+	}
+	if err := validateAgentProviderCommand(provider, cliCmd); err != nil {
+		return store.Agent{}, err
+	}
 	ag, err := s.store.CreateAgent(ctx, store.Agent{
 		ID:           uuid.NewString(),
 		ProjectID:    proj.ID,
 		Name:         name,
 		Handle:       handle,
-		Provider:     strings.TrimSpace(in.Provider),
+		Provider:     provider,
 		Model:        strings.TrimSpace(in.Model),
-		CLICommand:   strings.TrimSpace(in.CLICommand),
+		CLICommand:   cliCmd,
 		Role:         in.Role,
 		Discipline:   in.Discipline,
 		EffortTier:   strings.TrimSpace(in.EffortTier),
@@ -1741,6 +1752,28 @@ func defaultCLICommandForProvider(provider string) string {
 	}
 }
 
+// validateAgentProviderCommand rejects mismatched built-in provider/binary pairs
+// (such as provider="gemini" with cli_command="agy") so agents never fail at
+// runtime with incompatible CLI flags.
+func validateAgentProviderCommand(provider, cliCmd string) error {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	switch p {
+	case "claude", "gemini", "codex", "pi", "agy":
+	case "custom", "":
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported provider %q", ErrValidation, p)
+	}
+	base := strings.ToLower(strings.TrimSpace(filepath.Base(strings.TrimSpace(cliCmd))))
+	switch base {
+	case "claude", "gemini", "codex", "pi", "agy":
+		if base != p {
+			return fmt.Errorf("%w: cli_command %q belongs to provider %q, not %q — set provider to %q or cli_command to %q", ErrValidation, cliCmd, base, p, base, p)
+		}
+	}
+	return nil
+}
+
 func (s *Service) UpdateAgent(ctx context.Context, projKeyOrID, agentID string, in UpdateAgentInput) (store.Agent, error) {
 	proj, err := s.store.GetProjectByKeyOrID(ctx, projKeyOrID)
 	if err != nil {
@@ -1770,6 +1803,7 @@ func (s *Service) UpdateAgent(ctx context.Context, projKeyOrID, agentID string, 
 			target.Handle = h
 		}
 	}
+	oldProvider := target.Provider
 	providerChanged := false
 	if in.Provider != nil && strings.TrimSpace(*in.Provider) != "" {
 		p := strings.ToLower(strings.TrimSpace(*in.Provider))
@@ -1788,7 +1822,7 @@ func (s *Service) UpdateAgent(ctx context.Context, projKeyOrID, agentID string, 
 	}
 	if in.CLICommand != nil {
 		cmd := strings.TrimSpace(*in.CLICommand)
-		if cmd == "" && target.Provider != "custom" {
+		if (cmd == "" || (providerChanged && strings.EqualFold(cmd, defaultCLICommandForProvider(oldProvider)))) && target.Provider != "custom" {
 			cmd = defaultCLICommandForProvider(target.Provider)
 		}
 		target.CLICommand = cmd
@@ -1796,6 +1830,9 @@ func (s *Service) UpdateAgent(ctx context.Context, projKeyOrID, agentID string, 
 		if defCmd := defaultCLICommandForProvider(target.Provider); defCmd != "" {
 			target.CLICommand = defCmd
 		}
+	}
+	if err := validateAgentProviderCommand(target.Provider, target.CLICommand); err != nil {
+		return store.Agent{}, err
 	}
 	if in.Role != nil {
 		if !domain.ValidAgentRole(*in.Role) {

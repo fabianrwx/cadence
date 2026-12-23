@@ -616,15 +616,19 @@ func (m *Manager) supervise(proj store.Project, iss store.Issue, ag store.Agent,
 		m.bus.Publish(events.Event{Type: "issue.updated", ProjectID: proj.ID, EntityID: latestIss.ID, Payload: latestIss})
 	}
 
-	// Post agent's final summary response as a real comment on the ticket!
-	if strings.TrimSpace(res.LastMessage) != "" {
+	// Post agent's final summary (or clear failure diagnostic) as a comment on the ticket!
+	commentBody := strings.TrimSpace(res.LastMessage)
+	if commentBody == "" && (finalStatus == "failed" || finalStatus == "timed_out") && strings.TrimSpace(res.ErrorSummary) != "" {
+		commentBody = fmt.Sprintf("**Run %s (exit %d):**\n```\n%s\n```", finalStatus, res.ExitCode, truncate(strings.TrimSpace(res.ErrorSummary), 1500))
+	}
+	if commentBody != "" {
 		cmt, err := m.store.CreateComment(ctx, store.IssueComment{
 			ID:            uuid.NewString(),
 			ProjectID:     proj.ID,
 			IssueID:       iss.ID,
 			AuthorAgentID: ag.ID,
 			Kind:          domain.CommentRegular,
-			Body:          truncate(res.LastMessage, 4000),
+			Body:          truncate(commentBody, 4000),
 		})
 		if err == nil {
 			cmt.AuthorName = ag.Name
