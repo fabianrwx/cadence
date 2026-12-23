@@ -114,6 +114,9 @@ func (s *Service) SubmitForReview(ctx context.Context, projKeyOrID, issueKeyOrID
 		if !domain.CanAgentTransition(ag.Role, iss.Status, domain.StatusInReview) {
 			return store.Issue{}, fmt.Errorf("%w: role %s cannot submit for review", ErrForbidden, ag.Role)
 		}
+		if ag.Role == domain.RoleReviewer && iss.AssignedAgentID != ag.ID {
+			return store.Issue{}, fmt.Errorf("%w: reviewer @%s may only submit their own assigned QA/security issues for review", ErrForbidden, ag.Handle)
+		}
 		actorAgentID = ag.ID
 	}
 

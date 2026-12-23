@@ -119,7 +119,14 @@ func CanAgentTransition(r AgentRole, from, to IssueStatus) bool {
 		return (from == StatusBacklog || from == StatusTodo) && to == StatusInProgress ||
 			from == StatusInProgress && (to == StatusInReview || to == StatusEscalated || to == StatusTodo)
 	case RoleReviewer:
-		return from == StatusInReview && (to == StatusApproved || to == StatusInProgress || to == StatusEscalated)
+		if to == StatusDone || to == StatusMerging {
+			return false
+		}
+		// Reviewers can review in_review issues, and can also claim/submit their
+		// own QA/Security-owned stories (ownership & no-self-approval enforced in service).
+		return (from == StatusInReview && (to == StatusApproved || to == StatusInProgress || to == StatusEscalated)) ||
+			((from == StatusBacklog || from == StatusTodo) && to == StatusInProgress) ||
+			(from == StatusInProgress && (to == StatusInReview || to == StatusEscalated || to == StatusTodo))
 	default:
 		return false
 	}

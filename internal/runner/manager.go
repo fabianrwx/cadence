@@ -697,11 +697,25 @@ func buildIssuePrompt(proj store.Project, iss store.Issue, ag store.Agent, kind 
 		b.WriteString("\n")
 	}
 	b.WriteString("Execution instructions:\n")
-	b.WriteString("1. You are already inside the isolated Git worktree checked out on branch " + iss.BranchName + ".\n")
-	b.WriteString("2. Implement all requirements and acceptance criteria cleanly, and write/run automated tests to verify.\n")
-	b.WriteString("3. Stage and commit all changes (`git add -A && git commit -m \"...\"`) on this branch.\n")
-	b.WriteString("4. If Cadence MCP tools are available, call `cadence_submit_for_review` with issue_key=" + iss.Key + " and agent_handle=" + ag.Handle + ". ")
-	b.WriteString("If MCP tools are not loaded in your CLI, submit via: `curl -sf -X POST \"$CADENCE_MCP_URL\" -H \"Authorization: Bearer $CADENCE_MCP_TOKEN\" -H \"Content-Type: application/json\" -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cadence_submit_for_review\",\"arguments\":{\"issue_key\":\"" + iss.Key + "\",\"agent_handle\":\"" + ag.Handle + "\",\"summary\":\"<concise summary>\"}}}'`.\n")
+	b.WriteString("1. You are operating inside CADENCE (NOT Shepherd or Jira). Use ONLY Cadence MCP tools.\n")
+	b.WriteString("2. You are already inside the isolated Git worktree checked out on branch " + iss.BranchName + ".\n")
+	if ag.Role == domain.RoleReviewer || iss.Discipline == domain.DisciplineQA || iss.Discipline == domain.DisciplineSecurity {
+		b.WriteString("3. Execute the required QA/security verification thoroughly and commit your report/tests (`git add -A && git commit -m \"...\"`) on this branch.\n")
+		b.WriteString("4. If ALL verification checks pass: call `cadence_submit_for_review` with issue_key=" + iss.Key + " and agent_handle=" + ag.Handle + " so the Lead Architect or peer reviewer can sign off.\n")
+		epicArg := ""
+		if iss.EpicID != "" {
+			epicArg = ", epic_id=" + iss.EpicID
+		}
+		b.WriteString("5. If you discover defects in already-merged stories:\n")
+		b.WriteString("   a) File a concrete Bug ticket via `cadence_create_issue` (`issue_type=\"bug\"`, `status=\"todo\"`, `priority=\"high\"`" + epicArg + ", explicit `discipline`, file/line reproduction details, and verifiable `acceptance_criteria`).\n")
+		b.WriteString("   b) Link it as a blocker via `cadence_add_dependency` with `issue_key=\"" + iss.Key + "\"` and `depends_on_key=\"<new_bug_key>\"` so this verification story automatically unblocks after the fix merges.\n")
+		b.WriteString("   c) Call `cadence_report_blocked` with `issue_key=\"" + iss.Key + "\"`, `agent_handle=\"" + ag.Handle + "\"`, and a concise summary citing the newly filed Bug key(s).\n")
+	} else {
+		b.WriteString("3. Implement all requirements and acceptance criteria cleanly, and write/run automated tests to verify.\n")
+		b.WriteString("4. Stage and commit all changes (`git add -A && git commit -m \"...\"`) on this branch.\n")
+		b.WriteString("5. If Cadence MCP tools are available, call `cadence_submit_for_review` with issue_key=" + iss.Key + " and agent_handle=" + ag.Handle + ". ")
+		b.WriteString("If MCP tools are not loaded in your CLI, submit via: `curl -sf -X POST \"$CADENCE_MCP_URL\" -H \"Authorization: Bearer $CADENCE_MCP_TOKEN\" -H \"Content-Type: application/json\" -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cadence_submit_for_review\",\"arguments\":{\"issue_key\":\"" + iss.Key + "\",\"agent_handle\":\"" + ag.Handle + "\",\"summary\":\"<concise summary>\"}}}'`.\n")
+	}
 	return b.String()
 }
 

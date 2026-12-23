@@ -228,4 +228,41 @@ func TestMCPAuthLifecycleGuardsAndConfigReconcile(t *testing.T) {
 	if err != nil || !passed.AcceptanceCriteria[0].Done || !passed.AcceptanceCriteria[1].Done {
 		t.Fatalf("expected all acceptance criteria checked on PASS, got %+v err=%v", passed.AcceptanceCriteria, err)
 	}
+
+	// 9. QA reviewer CAN claim & submit their own assigned QA story, CANNOT submit
+	//    another agent's story, CANNOT self-approve, and Lead CAN approve it.
+	qaAgent, err := st.GetAgentByHandle(ctx, proj.ID, "sora-qa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	qaTask, err := svc.CreateIssue(ctx, proj.Key, u.ID, service.CreateIssueInput{
+		Title:           "E2E OpenLDAP verification",
+		Discipline:      domain.DisciplineQA,
+		Status:          domain.StatusTodo,
+		AssignedAgentID: qaAgent.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Create a real commit on qaTask's branch so non-empty handoff guard passes.
+	_, _ = vcs.RunGit(ctx, repoDir, "checkout", "-b", qaTask.BranchName, "main")
+	_ = os.WriteFile(filepath.Join(repoDir, "qa-report.md"), []byte("# QA Passed\n"), 0o644)
+	_, _ = vcs.RunGit(ctx, repoDir, "add", "qa-report.md")
+	_, _ = vcs.RunGit(ctx, repoDir, "commit", "-m", "add qa report")
+	_, _ = vcs.RunGit(ctx, repoDir, "checkout", "main")
+
+	if out, isErr := callTool("cadence_claim_issue", map[string]any{"issue_key": qaTask.Key, "agent_handle": "sora-qa"}); isErr {
+		t.Fatalf("expected reviewer to claim own QA story: %s", out)
+	}
+	if out, isErr := callTool("cadence_submit_for_review", map[string]any{"issue_key": qaTask.Key, "agent_handle": "sora-qa", "summary": "All E2E checks green"}); isErr {
+		t.Fatalf("expected reviewer to submit own QA story for review: %s", out)
+	}
+	// Reviewer still CANNOT self-approve their own assigned QA story!
+	if _, isErr := callTool("cadence_submit_qa_verdict", map[string]any{"issue_key": qaTask.Key, "reviewer_handle": "sora-qa", "verdict": "PASS"}); !isErr {
+		t.Fatal("CRITICAL: reviewer must not be allowed to self-approve their own QA story")
+	}
+	// Independent Lead Architect CAN approve QA's submitted story!
+	if out, isErr := callTool("cadence_submit_qa_verdict", map[string]any{"issue_key": qaTask.Key, "reviewer_handle": "aria-lead", "verdict": "PASS", "feedback": "E2E report verified."}); isErr {
+		t.Fatalf("expected Lead Architect to approve QA story: %s", out)
+	}
 }

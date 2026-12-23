@@ -272,6 +272,18 @@ func (o *Orchestrator) dispatchQAReviewer(ctx context.Context, proj store.Projec
 		reviewer = a
 		break
 	}
+	// If no other reviewer is available (e.g. a QA-owned E2E story submitted by
+	// the project's sole QA reviewer), fall back to an independent Lead Architect.
+	if reviewer == nil {
+		for i := range agents {
+			a := &agents[i]
+			if !a.Enabled || a.Role != domain.RoleLead || a.ID == iss.AssignedAgentID {
+				continue
+			}
+			reviewer = a
+			break
+		}
+	}
 	if reviewer == nil {
 		return
 	}
