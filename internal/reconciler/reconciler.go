@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -287,8 +288,17 @@ func (r *Reconciler) executeMerge(ctx context.Context, proj store.Project, iss s
 	// Record immutable story_outcomes telemetry row.
 	r.recordOutcome(ctx, proj, updated, "done")
 
-	// Safely clean up clean worktree and merged branch.
+	// Safely clean up clean worktree and merged branch, then clear worktree_path
+	// once verified removed from disk so done issues don't carry stale paths.
 	_ = vcs.CleanupStoryWorktree(ctx, proj.RootDir, iss.WorktreePath, iss.BranchName, targetBranch)
+	if updated.WorktreePath != "" {
+		if _, statErr := os.Stat(updated.WorktreePath); os.IsNotExist(statErr) {
+			updated.WorktreePath = ""
+			if cleared, uErr := r.store.UpdateIssue(ctx, updated, ""); uErr == nil {
+				updated = cleared
+			}
+		}
+	}
 
 	r.bus.Publish(events.Event{Type: "issue.updated", ProjectID: proj.ID, EntityID: updated.ID, Payload: updated})
 	r.bus.Publish(events.Event{Type: "merge.progress", ProjectID: proj.ID, EntityID: updated.ID, Payload: updated})
@@ -337,6 +347,32 @@ func (r *Reconciler) recordOutcome(ctx context.Context, proj store.Project, iss 
 			}
 		}
 	}
+	var durationSec int64
+	var earliest time.Time
+	if runs, err := r.store.ListRunsByIssue(ctx, iss.ID); err == nil {
+		for _, run := range runs {
+			if t, pErr := parseTimestamp(run.StartedAt); pErr == nil {
+				if earliest.IsZero() || t.Before(earliest) {
+					earliest = t
+				}
+			}
+		}
+	}
+	if earliest.IsZero() {
+		if t, pErr := parseTimestamp(iss.CreatedAt); pErr == nil {
+			earliest = t
+		}
+	}
+	if !earliest.IsZero() {
+		elapsed := time.Since(earliest)
+		if elapsed > 0 {
+			durationSec = int64(elapsed.Seconds())
+			if durationSec == 0 {
+				durationSec = 1
+			}
+		}
+	}
+
 	_ = r.store.RecordStoryOutcome(ctx, store.StoryOutcome{
 		ID:             uuid.NewString(),
 		ProjectID:      proj.ID,
@@ -352,7 +388,19 @@ func (r *Reconciler) recordOutcome(ctx context.Context, proj store.Project, iss 
 		HealAttempts:   iss.HealAttempts,
 		TokensTotal:    iss.TokensIn + iss.TokensOut,
 		CostUSD:        iss.CostUSD,
+		DurationSec:    durationSec,
 	})
+}
+
+func parseTimestamp(s string) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, errors.New("empty timestamp")
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t, nil
+	}
+	return time.Parse(time.RFC3339, s)
 }
 
 // FinalizeEpic pushes an epic's consolidated integration branch and opens one

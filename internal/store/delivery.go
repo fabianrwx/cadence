@@ -130,6 +130,20 @@ func (s *Store) RecordStoryOutcome(ctx context.Context, o StoryOutcome) error {
 	return err
 }
 
+// SyncStoryOutcomeTelemetry reconciles final rolled-up token/cost totals onto
+// a completed issue's story_outcomes row when an in-flight QA review run
+// finishes exiting shortly after the issue merged.
+func (s *Store) SyncStoryOutcomeTelemetry(ctx context.Context, issueID string, tokensTotal int64, costUSD float64) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE story_outcomes
+		SET tokens_total = MAX(tokens_total, ?),
+		    cost_usd = MAX(cost_usd, ?)
+		WHERE issue_id = ? AND terminal_status = 'done'`,
+		tokensTotal, costUSD, issueID,
+	)
+	return err
+}
+
 func (s *Store) ListStoryOutcomes(ctx context.Context, projectID string) ([]StoryOutcome, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, project_id, issue_id, agent_provider, agent_model, discipline, story_points,

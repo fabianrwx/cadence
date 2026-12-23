@@ -624,6 +624,9 @@ func (m *Manager) supervise(proj store.Project, iss store.Issue, ag store.Agent,
 			latestIss.HumanReason = fmt.Sprintf("Agent @%s run %s (exit %d): %s", ag.Handle, finalStatus, res.ExitCode, truncate(res.ErrorSummary, 160))
 		}
 		_, _ = m.store.UpdateIssue(ctx, latestIss, "")
+		if latestIss.Status == domain.StatusDone {
+			_ = m.store.SyncStoryOutcomeTelemetry(ctx, latestIss.ID, latestIss.TokensIn+latestIss.TokensOut, latestIss.CostUSD)
+		}
 		if budgetTripped {
 			m.bus.Publish(events.Event{Type: "issue.updated", ProjectID: proj.ID, EntityID: latestIss.ID, Payload: latestIss})
 		}

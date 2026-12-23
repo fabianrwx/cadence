@@ -71,6 +71,10 @@ func TestReconcilerEndToEndMergeQueueAndOutcomeRecording(t *testing.T) {
 	if err := vcs.EnsureWorktree(ctx, repo, wtDir, iss.BranchName, ep.IntegrationBranch); err != nil {
 		t.Fatalf("EnsureWorktree: %v", err)
 	}
+	iss.WorktreePath = wtDir
+	if _, err := st.UpdateIssue(ctx, iss, ""); err != nil {
+		t.Fatal(err)
+	}
 	_ = os.MkdirAll(filepath.Join(wtDir, "migrations"), 0o755)
 	_ = os.MkdirAll(filepath.Join(wtDir, "web", "components"), 0o755)
 	_ = os.WriteFile(filepath.Join(wtDir, "migrations", "002.sql"), []byte("CREATE TABLE t(id INT);\n"), 0o644)
@@ -104,11 +108,23 @@ func TestReconcilerEndToEndMergeQueueAndOutcomeRecording(t *testing.T) {
 	if finalIss.ShapeKey != "backend+schema+ui" {
 		t.Fatalf("expected StoryShape backend+schema+ui captured pre-cleanup, got %q", finalIss.ShapeKey)
 	}
+	if finalIss.WorktreePath != "" {
+		t.Fatalf("expected stale worktree_path cleared after clean removal, got %q", finalIss.WorktreePath)
+	}
 
-	// Verify immutable story_outcomes recorded first_pass_clean = true!
+	// Verify immutable story_outcomes recorded first_pass_clean = true and real duration_sec >= 1!
 	outcomes, err := st.ListStoryOutcomes(ctx, proj.ID)
-	if err != nil || len(outcomes) != 1 || !outcomes[0].FirstPassClean || outcomes[0].ShapeKey != "backend+schema+ui" {
-		t.Fatalf("expected 1 clean story_outcome, got %+v err=%v", outcomes, err)
+	if err != nil || len(outcomes) != 1 || !outcomes[0].FirstPassClean || outcomes[0].ShapeKey != "backend+schema+ui" || outcomes[0].DurationSec < 1 {
+		t.Fatalf("expected 1 clean story_outcome with duration_sec>=1, got %+v err=%v", outcomes, err)
+	}
+
+	// Verify SyncStoryOutcomeTelemetry updates tokens/cost when a QA run exits post-merge.
+	if err := st.SyncStoryOutcomeTelemetry(ctx, finalIss.ID, 58342, 0.19); err != nil {
+		t.Fatalf("SyncStoryOutcomeTelemetry: %v", err)
+	}
+	outcomesSynced, err := st.ListStoryOutcomes(ctx, proj.ID)
+	if err != nil || len(outcomesSynced) != 1 || outcomesSynced[0].TokensTotal != 58342 || outcomesSynced[0].CostUSD < 0.18 {
+		t.Fatalf("expected synced outcome telemetry, got %+v err=%v", outcomesSynced, err)
 	}
 
 	// Verify Epic automatically transitioned to integrating after its only story merged!
