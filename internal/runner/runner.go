@@ -45,6 +45,7 @@ type RunRequest struct {
 type StreamEvent struct {
 	Kind            string         `json:"kind"` // "thought" | "tool_call" | "tool_result" | "message" | "command" | "usage" | "status" | "error"
 	Text            string         `json:"text,omitempty"`
+	Delta           bool           `json:"delta,omitempty"`
 	ToolName        string         `json:"tool_name,omitempty"`
 	ToolInput       string         `json:"tool_input,omitempty"`
 	SessionID       string         `json:"session_id,omitempty"`
@@ -431,7 +432,15 @@ func ParseStreamLine(provider, line string) []StreamEvent {
 		if strings.EqualFold(strVal(obj, "role"), "user") {
 			return nil
 		}
-		if txt := strings.TrimSpace(firstNonEmpty(strVal(obj, "content"), strVal(obj, "text"))); txt != "" {
+		isDelta, _ := obj["delta"].(bool)
+		rawTxt := firstNonEmpty(strVal(obj, "content"), strVal(obj, "text"))
+		if isDelta {
+			if rawTxt != "" {
+				return []StreamEvent{{Kind: "message", Text: rawTxt, Delta: true, SessionID: sessionID}}
+			}
+			return nil
+		}
+		if txt := strings.TrimSpace(rawTxt); txt != "" {
 			return []StreamEvent{{Kind: "message", Text: txt, SessionID: sessionID}}
 		}
 
@@ -689,7 +698,11 @@ func (h *localHandle) pump(ctx context.Context, provider string, stdout, stderr 
 				}
 			}
 			if ev.Kind == "message" && ev.Text != "" {
-				res.LastMessage = ev.Text
+				if ev.Delta {
+					res.LastMessage += ev.Text
+				} else {
+					res.LastMessage = ev.Text
+				}
 			}
 			if ev.Kind == "error" && ev.Text != "" {
 				res.ErrorSummary = ev.Text

@@ -28,6 +28,40 @@ import (
 	"github.com/fabianrwx/cadence/internal/vcs"
 )
 
+// LiveStreamItem represents one normalized live event captured during an Epic
+// decomposition or Lead Architect chat turn.
+type LiveStreamItem struct {
+	Seq       int    `json:"seq"`
+	Kind      string `json:"kind"`
+	Text      string `json:"text,omitempty"`
+	ToolName  string `json:"tool_name,omitempty"`
+	ToolInput string `json:"tool_input,omitempty"`
+	Timestamp string `json:"timestamp"`
+}
+
+// EpicDecomposeRun tracks an active or recent Lead Architect Epic decomposition
+// with real-time stream events, token/cost telemetry, and cancellation support.
+type EpicDecomposeRun struct {
+	EpicID          string           `json:"epic_id"`
+	EpicKey         string           `json:"epic_key"`
+	EpicTitle       string           `json:"epic_title"`
+	ProjectID       string           `json:"project_id"`
+	AgentName       string           `json:"agent_name"`
+	AgentHandle     string           `json:"agent_handle"`
+	Provider        string           `json:"provider"`
+	Model           string           `json:"model"`
+	Status          string           `json:"status"` // "running" | "succeeded" | "failed" | "canceled"
+	TokensIn        int64            `json:"tokens_in"`
+	TokensOut       int64            `json:"tokens_out"`
+	CacheReadTokens int64            `json:"cache_read_tokens"`
+	CostUSD         float64          `json:"cost_usd"`
+	ExitCode        int              `json:"exit_code"`
+	Error           string           `json:"error,omitempty"`
+	StartedAt       string           `json:"started_at"`
+	FinishedAt      string           `json:"finished_at,omitempty"`
+	Events          []LiveStreamItem `json:"events"`
+}
+
 // Orchestrator reacts to domain events on the EventBus to drive autonomous
 // multi-agent handoffs without blocking HTTP/MCP handlers.
 type Orchestrator struct {
@@ -39,8 +73,11 @@ type Orchestrator struct {
 	ensureMCP    func(ctx context.Context, projKey string) error
 	stallTimeout time.Duration
 
-	mu          sync.Mutex
-	decomposing map[string]bool // epicID -> active decomposition guard
+	mu              sync.Mutex
+	decomposing     map[string]bool               // epicID -> active decomposition guard
+	decomposeRuns   map[string]*EpicDecomposeRun  // epicID -> live/recent run snapshot
+	decomposeHandle map[string]runner.RunHandle   // epicID -> active handle for cancellation
+	archTurns       map[string]*activeArchTurn    // projectID -> active architect chat turn
 }
 
 // SetEnsureMCPHook registers an optional callback that auto-provisions the
@@ -57,13 +94,16 @@ func New(st *store.Store, bus *events.Bus, runs *runner.Manager, execRunner runn
 		execRunner = runner.NewLocalExecRunner()
 	}
 	return &Orchestrator{
-		store:        st,
-		bus:          bus,
-		runs:         runs,
-		execRunner:   execRunner,
-		baseAPIURL:   strings.TrimRight(baseAPIURL, "/"),
-		stallTimeout: 15 * time.Minute,
-		decomposing:  make(map[string]bool),
+		store:           st,
+		bus:             bus,
+		runs:            runs,
+		execRunner:      execRunner,
+		baseAPIURL:      strings.TrimRight(baseAPIURL, "/"),
+		stallTimeout:    15 * time.Minute,
+		decomposing:     make(map[string]bool),
+		decomposeRuns:   make(map[string]*EpicDecomposeRun),
+		decomposeHandle: make(map[string]runner.RunHandle),
+		archTurns:       make(map[string]*activeArchTurn),
 	}
 }
 
@@ -668,6 +708,25 @@ func (o *Orchestrator) DecomposeEpic(ctx context.Context, projKeyOrID, epicID st
 		return "", err
 	}
 
+	startedAt := time.Now().UTC().Format(time.RFC3339)
+	runState := &EpicDecomposeRun{
+		EpicID:      ep.ID,
+		EpicKey:     ep.Key,
+		EpicTitle:   ep.Title,
+		ProjectID:   proj.ID,
+		AgentName:   lead.Name,
+		AgentHandle: lead.Handle,
+		Provider:    lead.Provider,
+		Model:       lead.Model,
+		Status:      "running",
+		StartedAt:   startedAt,
+		Events:      make([]LiveStreamItem, 0, 32),
+	}
+	o.mu.Lock()
+	o.decomposeRuns[ep.ID] = runState
+	o.decomposeHandle[ep.ID] = handle
+	o.mu.Unlock()
+
 	log.Printf("orchestrator: epic decomposition started for %s/%s via %s (%s)", proj.Key, ep.Key, lead.Name, lead.Provider)
 	o.bus.Publish(events.Event{
 		Type:      "epic.decompose.started",
@@ -679,26 +738,94 @@ func (o *Orchestrator) DecomposeEpic(ctx context.Context, projKeyOrID, epicID st
 	go func() {
 		defer o.clearDecomposing(ep.ID)
 		var lastErr string
+		seq := 0
 		for ev := range handle.Events() {
 			if ev.Kind == "error" && strings.TrimSpace(ev.Text) != "" {
 				lastErr = strings.TrimSpace(ev.Text)
 			}
+			seq++
+			item := LiveStreamItem{
+				Seq:       seq,
+				Kind:      ev.Kind,
+				Text:      ev.Text,
+				ToolName:  ev.ToolName,
+				ToolInput: ev.ToolInput,
+				Timestamp: time.Now().UTC().Format(time.RFC3339),
+			}
+			o.mu.Lock()
+			if cur := o.decomposeRuns[ep.ID]; cur != nil {
+				if ev.TokensIn > 0 {
+					cur.TokensIn += ev.TokensIn
+				}
+				if ev.TokensOut > 0 {
+					cur.TokensOut += ev.TokensOut
+				}
+				if ev.CacheReadTokens > 0 {
+					cur.CacheReadTokens += ev.CacheReadTokens
+				}
+				if ev.CostUSD > 0 {
+					cur.CostUSD = ev.CostUSD
+				}
+				if ev.Kind != "usage" {
+					cur.Events = append(cur.Events, item)
+					if len(cur.Events) > 150 {
+						cur.Events = cur.Events[len(cur.Events)-150:]
+					}
+				}
+			}
+			o.mu.Unlock()
+
+			o.bus.Publish(events.Event{
+				Type:      "epic.decompose.event",
+				ProjectID: proj.ID,
+				EntityID:  ep.ID,
+				Payload:   map[string]any{"epic_key": ep.Key, "event": item},
+			})
 		}
 		res := handle.Wait()
 		errMsg := strings.TrimSpace(res.ErrorSummary)
 		if errMsg == "" && res.ExitCode != 0 {
 			errMsg = lastErr
 		}
-		if res.ExitCode != 0 || errMsg != "" {
-			log.Printf("orchestrator: epic decomposition finished for %s/%s with exit=%d err=%s", proj.Key, ep.Key, res.ExitCode, errMsg)
+		status := "succeeded"
+		if res.Canceled {
+			status = "canceled"
+		} else if res.TimedOut || res.ExitCode != 0 {
+			status = "failed"
+		}
+
+		o.mu.Lock()
+		if cur := o.decomposeRuns[ep.ID]; cur != nil {
+			cur.Status = status
+			cur.ExitCode = res.ExitCode
+			cur.Error = errMsg
+			cur.FinishedAt = time.Now().UTC().Format(time.RFC3339)
+			if res.TokensIn > cur.TokensIn {
+				cur.TokensIn = res.TokensIn
+			}
+			if res.TokensOut > cur.TokensOut {
+				cur.TokensOut = res.TokensOut
+			}
+			if res.CacheReadTokens > cur.CacheReadTokens {
+				cur.CacheReadTokens = res.CacheReadTokens
+			}
+			if res.CostUSD > cur.CostUSD {
+				cur.CostUSD = res.CostUSD
+			}
+		}
+		delete(o.decomposeHandle, ep.ID)
+		o.mu.Unlock()
+
+		if status == "failed" {
+			log.Printf("orchestrator: epic decomposition finished for %s/%s with status=%s exit=%d err=%s", proj.Key, ep.Key, status, res.ExitCode, errMsg)
 		} else {
-			log.Printf("orchestrator: epic decomposition finished cleanly for %s/%s", proj.Key, ep.Key)
+			log.Printf("orchestrator: epic decomposition finished for %s/%s with status=%s", proj.Key, ep.Key, status)
 		}
 		o.bus.Publish(events.Event{
 			Type:      "epic.decompose.finished",
 			ProjectID: proj.ID,
 			EntityID:  ep.ID,
-			Payload:   map[string]any{"epic_key": ep.Key, "agent": lead.Name, "exit_code": res.ExitCode, "error": errMsg},
+			Payload:   map[string]any{"epic_key": ep.Key, "agent": lead.Name, "status": status, "exit_code": res.ExitCode, "error": errMsg},
 		})
 	}()
 
@@ -793,9 +920,48 @@ func (o *Orchestrator) RefineIssueSpec(ctx context.Context, projKeyOrID, issueKe
 	return lead.Name, nil
 }
 
+// ListEpicDecomposeRuns returns snapshots of active and recent Epic
+// decompositions for a project (deep-copied for thread safety).
+func (o *Orchestrator) ListEpicDecomposeRuns(projectID string) []EpicDecomposeRun {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make([]EpicDecomposeRun, 0)
+	for _, r := range o.decomposeRuns {
+		if r.ProjectID != projectID {
+			continue
+		}
+		cp := *r
+		cp.Events = append([]LiveStreamItem(nil), r.Events...)
+		out = append(out, cp)
+	}
+	// Running runs first, then newest started_at descending.
+	for i := 0; i < len(out); i++ {
+		for j := i + 1; j < len(out); j++ {
+			iRun := out[i].Status == "running"
+			jRun := out[j].Status == "running"
+			if (!iRun && jRun) || (iRun == jRun && out[j].StartedAt > out[i].StartedAt) {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	return out
+}
+
+// CancelEpicDecompose cancels an in-flight Epic decomposition via its OS process group.
+func (o *Orchestrator) CancelEpicDecompose(epicID string) error {
+	o.mu.Lock()
+	h, ok := o.decomposeHandle[epicID]
+	o.mu.Unlock()
+	if !ok || h == nil {
+		return errors.New("orchestrator: no active decomposition for this epic")
+	}
+	return h.Cancel()
+}
+
 func (o *Orchestrator) clearDecomposing(epicID string) {
 	o.mu.Lock()
 	delete(o.decomposing, epicID)
+	delete(o.decomposeHandle, epicID)
 	o.mu.Unlock()
 }
 

@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertCircle, CheckCircle2, GitBranch, GitPullRequest, Loader2, Plus, Sparkles, Trash2 } from 'lucide-react'
+import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Coins, GitBranch, GitPullRequest, Loader2, Plus, Sparkles, Square, Terminal, Trash2 } from 'lucide-react'
 import { api } from '../api'
-import type { Epic } from '../types'
+import type { Epic, EpicDecomposeRun } from '../types'
 import { StatusLozenge } from './Badges'
 
 const EPIC_COLORS = ['#6554C0', '#0052CC', '#00875A', '#FF8B00', '#00A3BF', '#DE350B']
@@ -24,6 +24,22 @@ export function EpicsDagView({
   const [color, setColor] = useState(EPIC_COLORS[0])
   const [statusBanner, setStatusBanner] = useState<{ kind: 'info' | 'success' | 'error'; text: string } | null>(null)
   const [decomposingEpicId, setDecomposingEpicId] = useState<string | null>(null)
+  const [expandedRunEpicId, setExpandedRunEpicId] = useState<string | null>(null)
+
+  const decomposeRunsQuery = useQuery({
+    queryKey: ['decompose-runs', projectKey],
+    queryFn: () => api.listDecomposeRuns(projectKey),
+    refetchInterval: (q) => ((q.state.data ?? []).some((r) => r.status === 'running') ? 1500 : 10000),
+  })
+  const decomposeRuns = decomposeRunsQuery.data ?? []
+
+  const cancelDecomposeMut = useMutation({
+    mutationFn: (epicId: string) => api.cancelDecomposeEpic(projectKey, epicId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['decompose-runs', projectKey] })
+    },
+    onError: (err: Error) => setStatusBanner({ kind: 'error', text: err.message }),
+  })
 
   useEffect(() => {
     const onDecompose = (ev: Event) => {
@@ -166,6 +182,107 @@ export function EpicsDagView({
               Dismiss
             </button>
           )}
+        </div>
+      )}
+
+      {/* Live / Recent Epic Decomposition Consoles */}
+      {decomposeRuns.length > 0 && (
+        <div className="space-y-2.5">
+          {decomposeRuns.map((run: EpicDecomposeRun) => {
+            const isRunning = run.status === 'running'
+            const isOpen = isRunning || expandedRunEpicId === run.epic_id
+            const totalTok = run.tokens_in + run.tokens_out
+            return (
+              <div
+                key={run.epic_id}
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] overflow-hidden"
+              >
+                <div className="px-4 py-2.5 bg-[var(--bg-sidebar)] border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedRunEpicId(isOpen && !isRunning ? null : run.epic_id)}
+                    className="flex items-center gap-2 font-bold text-[var(--text-primary)]"
+                  >
+                    {isOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                    {isRunning ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--brand)]" />
+                    ) : run.status === 'succeeded' ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                    ) : (
+                      <AlertCircle className="w-3.5 h-3.5 text-red-600" />
+                    )}
+                    <span className="font-mono text-[var(--brand)]">{run.epic_key}</span>
+                    <span>{run.epic_title}</span>
+                    <span className="font-normal text-[11px] text-[var(--text-muted)]">
+                      · {run.agent_name} ({run.provider})
+                    </span>
+                  </button>
+
+                  <div className="flex items-center gap-3 text-[11px] font-mono text-[var(--text-muted)]">
+                    {totalTok > 0 && (
+                      <span className="inline-flex items-center gap-1">
+                        <Terminal className="w-3 h-3" />
+                        {run.tokens_in} in / {run.tokens_out} out
+                      </span>
+                    )}
+                    {run.cost_usd > 0 && (
+                      <span className="inline-flex items-center gap-0.5 text-[var(--text-primary)] font-semibold">
+                        <Coins className="w-3 h-3 text-amber-500" />${run.cost_usd.toFixed(4)}
+                      </span>
+                    )}
+                    <span
+                      className={`px-1.5 py-0.5 rounded uppercase text-[10px] font-bold ${
+                        isRunning
+                          ? 'bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300'
+                          : run.status === 'succeeded'
+                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                            : 'bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300'
+                      }`}
+                    >
+                      {run.status}
+                    </span>
+                    {isRunning && (
+                      <button
+                        type="button"
+                        disabled={cancelDecomposeMut.isPending}
+                        onClick={() => cancelDecomposeMut.mutate(run.epic_id)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-sans font-semibold bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 dark:bg-red-950/50 dark:text-red-300 dark:border-red-900"
+                      >
+                        <Square className="w-2.5 h-2.5 fill-current" />
+                        Stop
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {isOpen && (
+                  <div className="p-3 max-h-56 overflow-y-auto font-mono text-[11px] space-y-1 bg-[var(--bg-canvas)]">
+                    {run.error && (
+                      <div className="text-red-600 dark:text-red-400 font-semibold pb-1">
+                        Error: {run.error}
+                      </div>
+                    )}
+                    {run.events.length === 0 ? (
+                      <div className="text-[var(--text-muted)]">
+                        {isRunning ? 'Starting Lead Architect decomposition...' : 'No stream events recorded.'}
+                      </div>
+                    ) : (
+                      run.events.slice(-40).map((ev) => (
+                        <div key={ev.seq} className="flex items-start gap-2">
+                          <span className="shrink-0 uppercase text-[10px] font-bold w-24 truncate text-sky-600 dark:text-sky-400">
+                            {ev.tool_name || ev.kind}
+                          </span>
+                          <span className="text-[var(--text-secondary)] break-words min-w-0">
+                            {ev.tool_input || ev.text || '...'}
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+            )
+          })}
         </div>
       )}
 

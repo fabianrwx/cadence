@@ -331,6 +331,74 @@ export interface MissionControlSnapshot {
   max_concurrent_runs: number
 }
 
+export interface LiveStreamItem {
+  seq: number
+  kind: string
+  text?: string
+  tool_name?: string
+  tool_input?: string
+  timestamp: string
+}
+
+export interface EpicDecomposeRun {
+  epic_id: string
+  epic_key: string
+  epic_title: string
+  project_id: string
+  agent_name: string
+  agent_handle: string
+  provider: string
+  model: string
+  status: 'running' | 'succeeded' | 'failed' | 'canceled'
+  tokens_in: number
+  tokens_out: number
+  cache_read_tokens: number
+  cost_usd: number
+  exit_code: number
+  error?: string
+  started_at: string
+  finished_at?: string
+  events: LiveStreamItem[]
+}
+
+export interface ArchitectToolCall {
+  name: string
+  input?: string
+}
+
+export interface ArchitectMessage {
+  id: string
+  project_id: string
+  role: 'user' | 'assistant' | 'system'
+  author_name: string
+  content: string
+  provider?: string
+  model?: string
+  cli_session_id?: string
+  tokens_in?: number
+  tokens_out?: number
+  cache_read_tokens?: number
+  cost_usd?: number
+  tool_calls?: ArchitectToolCall[]
+  status: 'running' | 'done' | 'failed' | 'canceled'
+  created_at: string
+}
+
+export interface ArchitectState {
+  agent_name: string
+  agent_handle: string
+  provider: string
+  model: string
+  active: boolean
+  active_started_at?: string
+  active_events: LiveStreamItem[]
+  session_id?: string
+  messages: ArchitectMessage[]
+  total_tokens_in: number
+  total_tokens_out: number
+  total_cost_usd: number
+}
+
 export interface IssueDetailBundle {
   issue: Issue
   comments: IssueComment[]

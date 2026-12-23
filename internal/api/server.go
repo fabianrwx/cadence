@@ -188,6 +188,12 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	apiMux.HandleFunc("POST /api/projects/{key}/orchestrator/advance", s.handleAdvanceUnblocked)
 	apiMux.HandleFunc("POST /api/projects/{key}/epics/{epicId}/finalize", s.handleFinalizeEpic)
 	apiMux.HandleFunc("POST /api/projects/{key}/epics/{epicId}/decompose", s.handleDecomposeEpic)
+	apiMux.HandleFunc("POST /api/projects/{key}/epics/{epicId}/decompose/cancel", s.handleCancelDecomposeEpic)
+	apiMux.HandleFunc("GET /api/projects/{key}/epics/decompose-runs", s.handleListDecomposeRuns)
+	apiMux.HandleFunc("GET /api/projects/{key}/architect", s.handleGetArchitectState)
+	apiMux.HandleFunc("POST /api/projects/{key}/architect/messages", s.handleSendArchitectMessage)
+	apiMux.HandleFunc("POST /api/projects/{key}/architect/cancel", s.handleCancelArchitectTurn)
+	apiMux.HandleFunc("DELETE /api/projects/{key}/architect", s.handleClearArchitectThread)
 	apiMux.HandleFunc("GET /api/projects/{key}/outcomes", s.handleListOutcomes)
 	apiMux.HandleFunc("GET /api/projects/{key}/insights", s.handleGetInsights)
 	apiMux.HandleFunc("GET /api/projects/{key}/memories", s.handleListMemories)
@@ -1373,6 +1379,73 @@ func (s *Server) handleDecomposeEpic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "decomposing", "agent": agentName})
+}
+
+func (s *Server) handleCancelDecomposeEpic(w http.ResponseWriter, r *http.Request) {
+	if err := s.orch.CancelEpicDecompose(r.PathValue("epicId")); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"canceled": true})
+}
+
+func (s *Server) handleListDecomposeRuns(w http.ResponseWriter, r *http.Request) {
+	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.orch.ListEpicDecomposeRuns(proj.ID))
+}
+
+func (s *Server) handleGetArchitectState(w http.ResponseWriter, r *http.Request) {
+	state, err := s.orch.GetArchitectState(r.Context(), r.PathValue("key"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, state)
+}
+
+func (s *Server) handleSendArchitectMessage(w http.ResponseWriter, r *http.Request) {
+	u, _ := currentUser(r.Context())
+	var req struct {
+		Content string `json:"content"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	author := u.DisplayName
+	if author == "" {
+		author = u.Username
+	}
+	msg, err := s.orch.SendArchitectMessage(r.Context(), r.PathValue("key"), author, req.Content)
+	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "Lead Architect is already responding — wait or stop the current turn first")
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, msg)
+}
+
+func (s *Server) handleCancelArchitectTurn(w http.ResponseWriter, r *http.Request) {
+	if err := s.orch.CancelArchitectTurn(r.Context(), r.PathValue("key")); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"canceled": true})
+}
+
+func (s *Server) handleClearArchitectThread(w http.ResponseWriter, r *http.Request) {
+	if err := s.orch.ClearArchitectThread(r.Context(), r.PathValue("key")); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"cleared": true})
 }
 
 func (s *Server) handleFinalizeEpic(w http.ResponseWriter, r *http.Request) {

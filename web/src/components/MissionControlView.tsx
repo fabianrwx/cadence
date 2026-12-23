@@ -96,8 +96,21 @@ export function MissionControlView({
     queryFn: () => api.getMissionControl(projectKey),
     refetchInterval: 4000,
   })
+  const decomposeQuery = useQuery({
+    queryKey: ['decompose-runs', projectKey],
+    queryFn: () => api.listDecomposeRuns(projectKey),
+    refetchInterval: 3000,
+  })
+  const cancelDecomposeMut = useMutation({
+    mutationFn: (epicId: string) => api.cancelDecomposeEpic(projectKey, epicId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['decompose-runs', projectKey] })
+    },
+    onError: (e: Error) => setErrMsg(e.message),
+  })
 
   const activeRuns = missionQuery.data?.active_runs ?? []
+  const activeDecomposes = (decomposeQuery.data ?? []).filter((r) => r.status === 'running')
   const queuedRuns = missionQuery.data?.queued_runs ?? []
   const recentRuns = missionQuery.data?.recent_runs ?? []
 
@@ -256,9 +269,9 @@ export function MissionControlView({
       {/* Live Active Fleet */}
       <section className="space-y-3">
         <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
-          Live Running Agents ({activeRuns.length})
+          Live Running Agents ({activeRuns.length + activeDecomposes.length})
         </h2>
-        {activeRuns.length === 0 ? (
+        {activeRuns.length === 0 && activeDecomposes.length === 0 ? (
           <div className="rounded-md border border-dashed border-[var(--border-strong)] bg-[var(--bg-card)] p-8 text-center space-y-2">
             <Bot className="w-7 h-7 mx-auto text-[var(--text-muted)]" />
             <div className="text-sm font-bold text-[var(--text-primary)]">Factory floor is idle</div>
@@ -268,6 +281,49 @@ export function MissionControlView({
           </div>
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+            {activeDecomposes.map((dr) => (
+              <div
+                key={`decomp-${dr.epic_id}`}
+                className="rounded-lg border border-[var(--brand)]/50 bg-[var(--bg-card)] overflow-hidden flex flex-col"
+              >
+                <div className="px-4 py-2.5 bg-[var(--bg-sidebar)] border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0">
+                    <div className="font-bold text-[var(--text-primary)] truncate">
+                      <span className="font-mono text-[var(--brand)] mr-1.5">{dr.epic_key}</span>
+                      {dr.epic_title}
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)] font-mono">
+                      Epic Decomposition · {dr.agent_name} ({dr.provider}) · {formatTokens(dr.tokens_in + dr.tokens_out)} tok
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={cancelDecomposeMut.isPending}
+                    onClick={() => cancelDecomposeMut.mutate(dr.epic_id)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 dark:bg-red-950/50 dark:text-red-300 dark:border-red-900 shrink-0"
+                  >
+                    <Square className="w-3 h-3 fill-current" />
+                    Stop
+                  </button>
+                </div>
+                <div className="p-3 h-52 overflow-y-auto font-mono text-[11px] space-y-1 bg-[var(--bg-canvas)]">
+                  {dr.events.length === 0 ? (
+                    <div className="text-[var(--text-muted)]">Waiting for Lead Architect stream...</div>
+                  ) : (
+                    dr.events.slice(-40).map((ev) => (
+                      <div key={ev.seq} className="flex items-start gap-2">
+                        <span className="shrink-0 uppercase text-[10px] font-bold w-20 truncate text-sky-600 dark:text-sky-400">
+                          {ev.tool_name || ev.kind}
+                        </span>
+                        <span className="text-[var(--text-secondary)] break-words min-w-0">
+                          {ev.tool_input || ev.text || '...'}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            ))}
             {activeRuns.map((run) => (
               <LiveRunCard
                 key={run.id}

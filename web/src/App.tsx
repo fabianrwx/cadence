@@ -14,6 +14,7 @@ import {
   KanbanSquare,
   ListTodo,
   LogOut,
+  MessageSquareCode,
   Moon,
   Network,
   Plus,
@@ -28,6 +29,7 @@ import {
 } from 'lucide-react'
 import { api, useProjectEvents } from './api'
 import { AllIssuesView } from './components/AllIssuesView'
+import { ArchitectChatView } from './components/ArchitectChatView'
 import { BacklogView } from './components/BacklogView'
 import { BoardView } from './components/BoardView'
 import { CommandPalette, CreateIssueModal, CreateProjectModal } from './components/CreateModals'
@@ -47,7 +49,7 @@ function extractInviteTokenFromURL(): string {
   return qp ? qp.trim() : ''
 }
 
-type NavView = 'board' | 'backlog' | 'issues' | 'epics' | 'inbox' | 'mission' | 'delivery' | 'agents' | 'insights' | 'settings'
+type NavView = 'board' | 'backlog' | 'issues' | 'epics' | 'architect' | 'inbox' | 'mission' | 'delivery' | 'agents' | 'insights' | 'settings'
 
 export function App() {
   const qc = useQueryClient()
@@ -414,6 +416,13 @@ export function App() {
                   open={sidebarOpen}
                   onClick={() => setView('epics')}
                 />
+                <NavItem
+                  icon={MessageSquareCode}
+                  label="Lead Architect"
+                  active={view === 'architect'}
+                  open={sidebarOpen}
+                  onClick={() => setView('architect')}
+                />
               </NavGroup>
 
               <NavGroup label="Delivery" open={sidebarOpen}>
@@ -531,6 +540,8 @@ export function App() {
               epics={epics}
               onSelectIssue={(k) => setSelectedIssueKey(k)}
             />
+          ) : view === 'architect' ? (
+            <ArchitectChatView projectKey={activeProject.key} />
           ) : view === 'inbox' ? (
             <InboxView
               issues={issues}

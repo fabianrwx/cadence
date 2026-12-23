@@ -5,10 +5,13 @@ import type {
   AgentPreset,
   AgentRuntimesReport,
   AgentRuntimeStatus,
+  ArchitectMessage,
+  ArchitectState,
   AuditEvent,
   DiffFile,
   EngineeringMemory,
   Epic,
+  EpicDecomposeRun,
   IntelligenceReport,
   Issue,
   IssueComment,
@@ -241,6 +244,28 @@ export const api = {
     request<{ status: string; agent: string }>(`/api/projects/${key}/epics/${epicId}/decompose`, {
       method: 'POST',
     }),
+  cancelDecomposeEpic: (key: string, epicId: string) =>
+    request<{ canceled: boolean }>(`/api/projects/${key}/epics/${epicId}/decompose/cancel`, {
+      method: 'POST',
+    }),
+  listDecomposeRuns: (key: string) =>
+    request<EpicDecomposeRun[]>(`/api/projects/${key}/epics/decompose-runs`),
+
+  getArchitectState: (key: string) =>
+    request<ArchitectState>(`/api/projects/${key}/architect`),
+  sendArchitectMessage: (key: string, content: string) =>
+    request<ArchitectMessage>(`/api/projects/${key}/architect/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ content }),
+    }),
+  cancelArchitectTurn: (key: string) =>
+    request<{ canceled: boolean }>(`/api/projects/${key}/architect/cancel`, {
+      method: 'POST',
+    }),
+  clearArchitectThread: (key: string) =>
+    request<{ cleared: boolean }>(`/api/projects/${key}/architect`, {
+      method: 'DELETE',
+    }),
   refineIssueSpec: (key: string, issueKey: string) =>
     request<{ status: string; agent: string }>(`/api/projects/${key}/issues/${issueKey}/refine`, {
       method: 'POST',
@@ -336,18 +361,35 @@ export function useProjectEvents(projectKey: string | undefined) {
     })
     es.addEventListener('epic.decompose.started', (ev: MessageEvent) => {
       refreshIssues()
+      void qc.invalidateQueries({ queryKey: ['decompose-runs', projectKey] })
       try {
         window.dispatchEvent(new CustomEvent('cadence:epic-decompose', { detail: { type: 'started', data: JSON.parse(ev.data) } }))
       } catch { /* ignore */ }
+    })
+    es.addEventListener('epic.decompose.event', () => {
+      void qc.invalidateQueries({ queryKey: ['decompose-runs', projectKey] })
     })
     es.addEventListener('epic.decompose.finished', (ev: MessageEvent) => {
       refreshIssues()
       void qc.invalidateQueries({ queryKey: ['epics', projectKey] })
       void qc.invalidateQueries({ queryKey: ['dag', projectKey] })
+      void qc.invalidateQueries({ queryKey: ['decompose-runs', projectKey] })
       try {
         window.dispatchEvent(new CustomEvent('cadence:epic-decompose', { detail: { type: 'finished', data: JSON.parse(ev.data) } }))
       } catch { /* ignore */ }
     })
+    const refreshArchitect = () => {
+      void qc.invalidateQueries({ queryKey: ['architect', projectKey] })
+    }
+    es.addEventListener('architect.started', refreshArchitect)
+    es.addEventListener('architect.event', refreshArchitect)
+    es.addEventListener('architect.finished', () => {
+      refreshArchitect()
+      refreshIssues()
+      void qc.invalidateQueries({ queryKey: ['epics', projectKey] })
+      void qc.invalidateQueries({ queryKey: ['dag', projectKey] })
+    })
+    es.addEventListener('architect.cleared', refreshArchitect)
     es.addEventListener('run.event', () => {
       void qc.invalidateQueries({ queryKey: ['run-events', projectKey] })
       void qc.invalidateQueries({ queryKey: ['issue-detail', projectKey] })
