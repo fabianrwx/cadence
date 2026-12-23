@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Coins, GitBranch, GitPullRequest, Loader2, Plus, Sparkles, Square, Terminal, Trash2 } from 'lucide-react'
+import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Coins, GitBranch, GitMerge, GitPullRequest, Loader2, Plus, Sparkles, Square, Terminal, Trash2 } from 'lucide-react'
 import { api } from '../api'
 import type { Epic, EpicDecomposeRun } from '../types'
 import { StatusLozenge } from './Badges'
@@ -10,10 +10,14 @@ const EPIC_COLORS = ['#6554C0', '#0052CC', '#00875A', '#FF8B00', '#00A3BF', '#DE
 export function EpicsDagView({
   projectKey,
   epics,
+  defaultBranch = 'main',
+  hasRemote = false,
   onSelectIssue,
 }: {
   projectKey: string
   epics: Epic[]
+  defaultBranch?: string
+  hasRemote?: boolean
   onSelectIssue: (issueKey: string) => void
 }) {
   const qc = useQueryClient()
@@ -102,6 +106,46 @@ export function EpicsDagView({
       setShowNew(false)
       void qc.invalidateQueries({ queryKey: ['epics', projectKey] })
     },
+  })
+
+  const [mergingEpicId, setMergingEpicId] = useState<string | null>(null)
+  const [finalizingEpicId, setFinalizingEpicId] = useState<string | null>(null)
+
+  const mergeEpicMut = useMutation({
+    mutationFn: (epicId: string) => api.mergeEpic(projectKey, epicId),
+    onMutate: (epicId) => setMergingEpicId(epicId),
+    onSuccess: (res) => {
+      const shortSha = res.merged_sha ? res.merged_sha.slice(0, 8) : ''
+      setStatusBanner({
+        kind: 'success',
+        text: `Merged Epic cleanly into ${res.default_branch}${shortSha ? ` (${shortSha})` : ''} via .worktrees/_integration!`,
+      })
+      void qc.invalidateQueries({ queryKey: ['epics', projectKey] })
+      void qc.invalidateQueries({ queryKey: ['issues', projectKey] })
+      void qc.invalidateQueries({ queryKey: ['dag', projectKey] })
+    },
+    onError: (err: Error) => {
+      setStatusBanner({ kind: 'error', text: `Merge to ${defaultBranch} failed: ${err.message}` })
+    },
+    onSettled: () => setMergingEpicId(null),
+  })
+
+  const finalizeEpicMut = useMutation({
+    mutationFn: (epicId: string) => api.finalizeEpic(projectKey, epicId),
+    onMutate: (epicId) => setFinalizingEpicId(epicId),
+    onSuccess: (res) => {
+      setStatusBanner({
+        kind: 'success',
+        text: res.pr_url
+          ? `Opened consolidated GitHub PR #${res.pr_number} (${res.pr_url}).`
+          : `Epic integration branch updated cleanly (local-only repo).`,
+      })
+      void qc.invalidateQueries({ queryKey: ['epics', projectKey] })
+    },
+    onError: (err: Error) => {
+      setStatusBanner({ kind: 'error', text: `Open PR failed: ${err.message}` })
+    },
+    onSettled: () => setFinalizingEpicId(null),
   })
 
   const deleteEpicMut = useMutation({
@@ -381,40 +425,105 @@ export function EpicsDagView({
                 <span className="font-semibold">{pct}%</span>
               </div>
 
-              <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+              {ep.finalize_error && (
+                <div className="mb-2 px-2 py-1.5 rounded border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-[11px] text-red-700 dark:text-red-300 break-words">
+                  {ep.finalize_error}
+                </div>
+              )}
+
+              <div className="pt-2 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
                 <span className="inline-flex items-center gap-1 font-mono truncate flex-1 min-w-0" title={ep.integration_branch}>
                   <GitBranch className="w-3 h-3 shrink-0" />
                   <span className="truncate">{ep.integration_branch}</span>
                 </span>
-                {ep.status === 'open' && (
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      decomposeMut.mutate(ep.id)
-                    }}
-                    disabled={decomposeMut.isPending || decomposingEpicId === ep.id}
-                    title="Dispatch Lead Architect to create vertical stories & dependencies for this Epic"
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--brand)]/40 bg-[var(--brand-soft)]/40 text-[var(--brand)] font-semibold hover:bg-[var(--brand-soft)] disabled:opacity-50 shrink-0"
-                  >
-                    {decomposingEpicId === ep.id ? (
-                      <Loader2 className="w-3 h-3 animate-spin" />
-                    ) : (
-                      <Sparkles className="w-3 h-3" />
-                    )}
-                    {decomposingEpicId === ep.id ? 'Breaking Down...' : 'Break Down'}
-                  </button>
-                )}
-                {ep.pr_url && (
-                  <a
-                    href={ep.pr_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    onClick={(e) => e.stopPropagation()}
-                    className="inline-flex items-center gap-1 text-[var(--brand)] font-semibold hover:underline"
-                  >
-                    <GitPullRequest className="w-3 h-3" /> PR #{ep.pr_number}
-                  </a>
-                )}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {ep.status === 'open' && (ep.total_issues === 0 || ep.done_issues < ep.total_issues) && (
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        decomposeMut.mutate(ep.id)
+                      }}
+                      disabled={decomposeMut.isPending || decomposingEpicId === ep.id}
+                      title="Dispatch Lead Architect to create vertical stories & dependencies for this Epic"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--brand)]/40 bg-[var(--brand-soft)]/40 text-[var(--brand)] font-semibold hover:bg-[var(--brand-soft)] disabled:opacity-50"
+                    >
+                      {decomposingEpicId === ep.id ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3 h-3" />
+                      )}
+                      {decomposingEpicId === ep.id ? 'Breaking Down...' : 'Break Down'}
+                    </button>
+                  )}
+
+                  {(ep.status === 'integrating' ||
+                    (ep.status === 'open' && ep.total_issues > 0 && ep.done_issues === ep.total_issues)) && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={mergingEpicId === ep.id}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (
+                            window.confirm(
+                              `Merge ${ep.integration_branch} into ${defaultBranch} via .worktrees/_integration and mark ${ep.key} Done?`,
+                            )
+                          ) {
+                            mergeEpicMut.mutate(ep.id)
+                          }
+                        }}
+                        title={`Merge ${ep.integration_branch} into ${defaultBranch} locally`}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-600 text-white font-semibold hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        {mergingEpicId === ep.id ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <GitMerge className="w-3 h-3" />
+                        )}
+                        Merge to {defaultBranch}
+                      </button>
+
+                      {hasRemote && !ep.pr_url && (
+                        <button
+                          type="button"
+                          disabled={finalizingEpicId === ep.id}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            finalizeEpicMut.mutate(ep.id)
+                          }}
+                          title="Push epic integration branch to remote and open consolidated Pull Request"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--brand)]/40 bg-[var(--brand-soft)]/40 text-[var(--brand)] font-semibold hover:bg-[var(--brand-soft)] disabled:opacity-50"
+                        >
+                          {finalizingEpicId === ep.id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <GitPullRequest className="w-3 h-3" />
+                          )}
+                          Open PR
+                        </button>
+                      )}
+                    </>
+                  )}
+
+                  {ep.pr_url && (
+                    <a
+                      href={ep.pr_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={(e) => e.stopPropagation()}
+                      className="inline-flex items-center gap-1 text-[var(--brand)] font-semibold hover:underline"
+                    >
+                      <GitPullRequest className="w-3 h-3" /> PR #{ep.pr_number}
+                    </a>
+                  )}
+
+                  {ep.status === 'merged' && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 font-bold text-[10px] uppercase">
+                      <CheckCircle2 className="w-3 h-3" />
+                      Merged
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
           )

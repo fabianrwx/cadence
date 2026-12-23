@@ -32,9 +32,10 @@ type Reconciler struct {
 	githubBaseURL string // optional override for tests/GHE
 	tickInterval  time.Duration
 
-	mu      sync.Mutex
-	workers map[string]chan struct{} // projectID -> coalescing kick channel
-	rootCtx context.Context
+	mu       sync.Mutex
+	workers  map[string]chan struct{} // projectID -> coalescing kick channel
+	projLock map[string]*sync.Mutex   // projectID -> serializes integration worktree access
+	rootCtx  context.Context
 }
 
 func New(st *store.Store, bus *events.Bus, encKey []byte) *Reconciler {
@@ -44,7 +45,22 @@ func New(st *store.Store, bus *events.Bus, encKey []byte) *Reconciler {
 		encKey:       encKey,
 		tickInterval: 15 * time.Second,
 		workers:      make(map[string]chan struct{}),
+		projLock:     make(map[string]*sync.Mutex),
 	}
+}
+
+func (r *Reconciler) projectMutex(projectID string) *sync.Mutex {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.projLock == nil {
+		r.projLock = make(map[string]*sync.Mutex)
+	}
+	pm, ok := r.projLock[projectID]
+	if !ok {
+		pm = &sync.Mutex{}
+		r.projLock[projectID] = pm
+	}
+	return pm
 }
 
 // Start recovers interrupted merges and launches the periodic project supervisor.
@@ -137,6 +153,10 @@ func (r *Reconciler) runProjectWorker(ctx context.Context, projectID string, wak
 // ProcessProjectOnce drains all queued merges for one project and checks epic
 // finalization & PR status sync. Safe to call synchronously in tests or API triggers.
 func (r *Reconciler) ProcessProjectOnce(ctx context.Context, projectID string) {
+	pm := r.projectMutex(projectID)
+	pm.Lock()
+	defer pm.Unlock()
+
 	proj, err := r.store.GetProjectByKeyOrID(ctx, projectID)
 	if err != nil {
 		return
@@ -407,6 +427,67 @@ func (r *Reconciler) FinalizeEpic(ctx context.Context, proj store.Project, ep st
 	_ = r.store.UpdateEpicIntegration(ctx, proj.ID, ep.ID, "integrating", ep.PRNumber, ep.PRURL, "local", now, "")
 	r.bus.Publish(events.Event{Type: "epic.updated", ProjectID: proj.ID, EntityID: ep.ID})
 	return nil
+}
+
+// MergeEpicToDefault merges an Epic's consolidated integration branch into the
+// project's default branch (e.g. main) inside .worktrees/_integration without
+// mutating the user's primary checkout, then marks the Epic done.
+func (r *Reconciler) MergeEpicToDefault(ctx context.Context, proj store.Project, ep store.Epic) (string, error) {
+	if strings.TrimSpace(proj.RootDir) == "" {
+		return "", errors.New("reconciler: project root_dir is not configured")
+	}
+	if strings.TrimSpace(ep.IntegrationBranch) == "" {
+		return "", errors.New("reconciler: epic has no integration branch")
+	}
+	target := strings.TrimSpace(proj.DefaultBranch)
+	if target == "" {
+		target = "main"
+	}
+
+	pm := r.projectMutex(proj.ID)
+	pm.Lock()
+	defer pm.Unlock()
+
+	if _, err := vcs.RunGit(ctx, proj.RootDir, "rev-parse", "--verify", "refs/heads/"+ep.IntegrationBranch); err != nil {
+		return "", fmt.Errorf("reconciler: integration branch %q does not exist locally", ep.IntegrationBranch)
+	}
+
+	state, err := vcs.ClassifyBranchIntegration(ctx, proj.RootDir, ep.IntegrationBranch, target)
+	if err != nil {
+		return "", err
+	}
+
+	var mergedSHA string
+	switch state {
+	case vcs.IntegrationEmpty:
+		return "", fmt.Errorf("reconciler: epic branch %q has zero commits ahead of %q", ep.IntegrationBranch, target)
+	case vcs.IntegrationAlreadyMerged:
+		sha, shaErr := vcs.RunGit(ctx, proj.RootDir, "rev-parse", "refs/heads/"+target)
+		if shaErr != nil {
+			return "", shaErr
+		}
+		mergedSHA = strings.TrimSpace(sha)
+	default:
+		commitMsg := fmt.Sprintf("Merge epic %s: %s", ep.Key, ep.Title)
+		sha, mergeErr := vcs.MergeInIntegrationWorktree(ctx, proj.RootDir, ep.IntegrationBranch, target, target, commitMsg, nil)
+		if mergeErr != nil {
+			_ = r.store.UpdateEpicIntegration(ctx, proj.ID, ep.ID, "integrating", ep.PRNumber, ep.PRURL, ep.PRState, ep.FinalizedAt, mergeErr.Error())
+			r.bus.Publish(events.Event{Type: "epic.updated", ProjectID: proj.ID, EntityID: ep.ID})
+			return "", mergeErr
+		}
+		mergedSHA = sha
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if err := r.store.UpdateEpicIntegration(ctx, proj.ID, ep.ID, "merged", ep.PRNumber, ep.PRURL, "merged", now, ""); err != nil {
+		return "", err
+	}
+	ep.Status = "merged"
+	ep.PRState = "merged"
+	ep.FinalizedAt = now
+	ep.FinalizeError = ""
+	r.bus.Publish(events.Event{Type: "epic.updated", ProjectID: proj.ID, EntityID: ep.ID, Payload: ep})
+	return mergedSHA, nil
 }
 
 func (r *Reconciler) reconcileEpics(ctx context.Context, proj store.Project) {

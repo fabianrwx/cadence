@@ -538,6 +538,8 @@ export function App() {
             <EpicsDagView
               projectKey={activeProject.key}
               epics={epics}
+              defaultBranch={activeProject.default_branch || 'main'}
+              hasRemote={Boolean(activeProject.repo_url)}
               onSelectIssue={(k) => setSelectedIssueKey(k)}
             />
           ) : view === 'architect' ? (

@@ -239,7 +239,15 @@ export const api = {
   getMissionControl: (key: string) =>
     request<MissionControlSnapshot>(`/api/projects/${key}/runs`),
   finalizeEpic: (key: string, epicId: string) =>
-    request<{ ok: boolean }>(`/api/projects/${key}/epics/${epicId}/finalize`, { method: 'POST' }),
+    request<{ ok: boolean; status?: string; pr_url?: string; pr_number?: number; pr_state?: string }>(
+      `/api/projects/${key}/epics/${epicId}/finalize`,
+      { method: 'POST' },
+    ),
+  mergeEpic: (key: string, epicId: string) =>
+    request<{ ok: boolean; merged_sha: string; default_branch: string }>(
+      `/api/projects/${key}/epics/${epicId}/merge`,
+      { method: 'POST' },
+    ),
   decomposeEpic: (key: string, epicId: string) =>
     request<{ status: string; agent: string }>(`/api/projects/${key}/epics/${epicId}/decompose`, {
       method: 'POST',

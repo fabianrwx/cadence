@@ -116,4 +116,23 @@ func TestReconcilerEndToEndMergeQueueAndOutcomeRecording(t *testing.T) {
 	if len(epics) != 1 || epics[0].Status != "integrating" {
 		t.Fatalf("expected epic status integrating, got %+v", epics)
 	}
+
+	// Merge consolidated Epic branch into main cleanly via .worktrees/_integration!
+	mergedSHA, err := rec.MergeEpicToDefault(ctx, proj, epics[0])
+	if err != nil || mergedSHA == "" {
+		t.Fatalf("MergeEpicToDefault: sha=%q err=%v", mergedSHA, err)
+	}
+	mainHead, err := vcs.RunGit(ctx, repo, "rev-parse", "refs/heads/main")
+	if err != nil || mainHead != mergedSHA {
+		t.Fatalf("expected main ref %q to match mergedSHA %q, err=%v", mainHead, mergedSHA, err)
+	}
+	epicsAfter, _ := st.ListEpics(ctx, proj.ID, proj.Key)
+	if len(epicsAfter) != 1 || epicsAfter[0].Status != "merged" || epicsAfter[0].PRState != "merged" {
+		t.Fatalf("expected epic status=merged pr_state=merged, got %+v", epicsAfter)
+	}
+	// Calling MergeEpicToDefault again is idempotent (already integrated).
+	mergedSHA2, err := rec.MergeEpicToDefault(ctx, proj, epicsAfter[0])
+	if err != nil || mergedSHA2 != mergedSHA {
+		t.Fatalf("expected idempotent second MergeEpicToDefault, got sha=%q err=%v", mergedSHA2, err)
+	}
 }

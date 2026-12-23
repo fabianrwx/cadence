@@ -187,6 +187,7 @@ func NewServer(ctx context.Context, svc *service.Service, spaFS fs.FS, cfg Confi
 	apiMux.HandleFunc("POST /api/projects/{key}/merge-queue/kick", s.handleKickMergeQueue)
 	apiMux.HandleFunc("POST /api/projects/{key}/orchestrator/advance", s.handleAdvanceUnblocked)
 	apiMux.HandleFunc("POST /api/projects/{key}/epics/{epicId}/finalize", s.handleFinalizeEpic)
+	apiMux.HandleFunc("POST /api/projects/{key}/epics/{epicId}/merge", s.handleMergeEpic)
 	apiMux.HandleFunc("POST /api/projects/{key}/epics/{epicId}/decompose", s.handleDecomposeEpic)
 	apiMux.HandleFunc("POST /api/projects/{key}/epics/{epicId}/decompose/cancel", s.handleCancelDecomposeEpic)
 	apiMux.HandleFunc("GET /api/projects/{key}/epics/decompose-runs", s.handleListDecomposeRuns)
@@ -1475,7 +1476,61 @@ func (s *Server) handleFinalizeEpic(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	// Reload updated epic to return PR metadata cleanly.
+	updatedEp := *target
+	if fresh, err := s.svc.Store().ListEpics(r.Context(), proj.ID, proj.Key); err == nil {
+		for _, fe := range fresh {
+			if fe.ID == target.ID {
+				updatedEp = fe
+				break
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"status":    updatedEp.Status,
+		"pr_url":    updatedEp.PRURL,
+		"pr_number": updatedEp.PRNumber,
+		"pr_state":  updatedEp.PRState,
+	})
+}
+
+func (s *Server) handleMergeEpic(w http.ResponseWriter, r *http.Request) {
+	proj, err := s.svc.Store().GetProjectByKeyOrID(r.Context(), r.PathValue("key"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	epics, err := s.svc.Store().ListEpics(r.Context(), proj.ID, proj.Key)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var target *store.Epic
+	for i := range epics {
+		if epics[i].ID == r.PathValue("epicId") {
+			target = &epics[i]
+			break
+		}
+	}
+	if target == nil {
+		writeError(w, http.StatusNotFound, "epic not found")
+		return
+	}
+	mergedSHA, err := s.reconciler.MergeEpicToDefault(r.Context(), proj, *target)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	branch := proj.DefaultBranch
+	if branch == "" {
+		branch = "main"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"merged_sha":     mergedSHA,
+		"default_branch": branch,
+	})
 }
 
 func (s *Server) handleListOutcomes(w http.ResponseWriter, r *http.Request) {
