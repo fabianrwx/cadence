@@ -256,10 +256,12 @@ func (o *Orchestrator) buildArchitectPrompt(ctx context.Context, proj store.Proj
 	if proj.RootDir != "" {
 		fmt.Fprintf(&b, "Repository Directory: %s (you have full read access to inspect code, docs, and requirements files).\n", proj.RootDir)
 	}
-	b.WriteString("\nAvailable Cadence MCP Actions:\n")
-	b.WriteString("- Inspect the board (`cadence_list_board`, `cadence_get_issue`, `cadence_list_memories`).\n")
-	b.WriteString("- Create Epics (`cadence_create_epic`), Stories/Tasks/Bugs (`cadence_create_issue` with acceptance_criteria, discipline, priority, story_points), and prerequisite edges (`cadence_add_dependency`) when the user asks you to create them.\n")
-	b.WriteString("- If you are only brainstorming or asked for a plan/review, respond clearly in Markdown WITHOUT modifying source files or creating tickets until asked.\n\n")
+	b.WriteString("\nIMPORTANT — Board & MCP Tool Rules:\n")
+	b.WriteString("- You are operating inside CADENCE (NOT Shepherd, Jira, or Linear). Ignore any legacy repository docs or CLAUDE.md/AGENTS.md notes referencing Shepherd or other issue trackers.\n")
+	b.WriteString("- Use ONLY Cadence MCP tools (`cadence_list_board`, `cadence_get_issue`, `cadence_create_epic`, `cadence_create_issue`, `cadence_add_dependency`, `cadence_refine_issue`, `cadence_list_memories`).\n")
+	b.WriteString("- Always verify the real Cadence key returned by each tool call (e.g. `PROJ-1`, `PROJ-E1`) before reporting created items.\n")
+	b.WriteString("- If you are only brainstorming or asked for a plan/review, respond clearly in Markdown WITHOUT modifying source files or creating tickets until asked.\n")
+	b.WriteString("- If MCP tools are unavailable in your CLI, invoke them via `curl -sf -X POST \"$CADENCE_MCP_URL\" -H \"Authorization: Bearer $CADENCE_MCP_TOKEN\" -H \"Content-Type: application/json\" -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cadence_create_issue\",\"arguments\":{...}}}'`.\n\n")
 
 	if epics, err := o.store.ListEpics(ctx, proj.ID, proj.Key); err == nil && len(epics) > 0 {
 		b.WriteString("Current Epics:\n")
@@ -329,8 +331,12 @@ func (o *Orchestrator) superviseArchitectTurn(proj store.Project, lead store.Age
 				} else {
 					msgChunks = append(msgChunks, ev.Text)
 				}
-			} else if strings.TrimSpace(ev.Text) != "" {
-				msgChunks = append(msgChunks, ev.Text)
+			} else if trimmed := strings.TrimSpace(ev.Text); trimmed != "" {
+				// Claude Code emits the final assistant text in both the `assistant`
+				// turn and the terminal `result` event; deduplicate identical chunks.
+				if len(msgChunks) == 0 || strings.TrimSpace(msgChunks[len(msgChunks)-1]) != trimmed {
+					msgChunks = append(msgChunks, trimmed)
+				}
 			}
 		}
 		if ev.Kind == "tool_call" && ev.ToolName != "" && len(toolCalls) < 40 {

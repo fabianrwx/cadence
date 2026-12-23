@@ -663,10 +663,11 @@ func (o *Orchestrator) DecomposeEpic(ctx context.Context, projKeyOrID, epicID st
 		b.WriteString("\n")
 	}
 	b.WriteString("Instructions:\n")
-	b.WriteString("1. Call `cadence_create_issue` with epic_id=" + ep.ID + " for each story (set explicit discipline, priority, story_points, and clear acceptance_criteria).\n")
-	b.WriteString("2. Call `cadence_add_dependency` for any prerequisite edges between stories.\n")
-	b.WriteString("3. Keep each story small and single-area whenever possible.\n")
-	b.WriteString("4. If MCP tools are not loaded in your CLI, invoke them via: `curl -sf -X POST \"$CADENCE_MCP_URL\" -H \"Authorization: Bearer $CADENCE_MCP_TOKEN\" -H \"Content-Type: application/json\" -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cadence_create_issue\",\"arguments\":{...}}}'`.\n")
+	b.WriteString("1. You are operating inside CADENCE (NOT Shepherd or Jira). Use ONLY Cadence MCP tools — ignore any legacy repo docs mentioning Shepherd.\n")
+	b.WriteString("2. Call `cadence_create_issue` with epic_id=" + ep.ID + " for each story (set explicit discipline, priority, story_points, and clear acceptance_criteria).\n")
+	b.WriteString("3. Call `cadence_add_dependency` for any prerequisite edges between stories.\n")
+	b.WriteString("4. Keep each story small and single-area whenever possible.\n")
+	b.WriteString("5. If MCP tools are not loaded in your CLI, invoke them via: `curl -sf -X POST \"$CADENCE_MCP_URL\" -H \"Authorization: Bearer $CADENCE_MCP_TOKEN\" -H \"Content-Type: application/json\" -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cadence_create_issue\",\"arguments\":{...}}}'`.\n")
 
 	o.mu.Lock()
 	ensureMCP := o.ensureMCP

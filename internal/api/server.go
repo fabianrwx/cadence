@@ -1627,7 +1627,7 @@ func (s *Server) ensureProjectMCPConfig(ctx context.Context, projKey, baseURL st
 	if info, statErr := os.Stat(proj.RootDir); statErr != nil || !info.IsDir() {
 		return nil
 	}
-	if _, statErr := os.Stat(filepath.Join(proj.RootDir, ".mcp.json")); statErr == nil {
+	if raw, readErr := os.ReadFile(filepath.Join(proj.RootDir, ".mcp.json")); readErr == nil && mcp.HasCadenceServer(raw) {
 		return nil
 	}
 	rawTok, err := s.svc.RotateProjectAPIToken(ctx, proj.Key)

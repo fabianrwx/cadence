@@ -289,3 +289,70 @@ func TestArchitectChatConcurrentConflict(t *testing.T) {
 		t.Fatalf("expected ErrConflict on concurrent turn, got %v", err)
 	}
 }
+
+func TestArchitectChatDeduplicatesClaudeAssistantAndResultMessages(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// Claude Code emits the same final response in both `assistant` and `result`.
+	scriptPath := filepath.Join(tmp, "mock-claude.sh")
+	script := `#!/bin/sh
+echo '{"type":"system","subtype":"init","session_id":"cl-dup-1"}'
+echo '{"type":"assistant","session_id":"cl-dup-1","message":{"content":[{"type":"text","text":"Created epic and 3 stories."}]}}'
+echo '{"type":"result","session_id":"cl-dup-1","total_cost_usd":0.02,"result":"Created epic and 3 stories."}'
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "cadence.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	key, _ := secret.DeriveKey("claude-dedup")
+	bus := events.NewBus()
+	svc := service.New(st, bus, key)
+	proj, err := svc.CreateProject(ctx, service.CreateProjectInput{Key: "DUP", Name: "Dedup", RootDir: tmp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.CreateAgent(ctx, store.Agent{
+		ID:         uuid.NewString(),
+		ProjectID:  proj.ID,
+		Name:       "Aria",
+		Handle:     "aria-lead",
+		Provider:   "custom",
+		CLICommand: scriptPath,
+		Role:       domain.RoleLead,
+		Enabled:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orch := New(st, bus, runner.NewManager(st, bus, runner.NewLocalExecRunner()), runner.NewLocalExecRunner(), "http://127.0.0.1:8080")
+	ch, unsub := bus.Subscribe(proj.ID)
+	defer unsub()
+
+	if _, err := orch.SendArchitectMessage(ctx, proj.Key, "Bob", "Create stories"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			if ev.Type == "architect.finished" {
+				state, err := orch.GetArchitectState(ctx, proj.Key)
+				if err != nil || len(state.Messages) != 2 {
+					t.Fatalf("expected 2 messages, got %d err=%v", len(state.Messages), err)
+				}
+				if got := state.Messages[1].Content; got != "Created epic and 3 stories." {
+					t.Fatalf("expected deduplicated reply, got %q", got)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for architect.finished")
+		}
+	}
+}

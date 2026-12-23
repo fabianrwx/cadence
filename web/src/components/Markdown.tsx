@@ -54,10 +54,26 @@ function splitCodeBlocks(src: string): Array<{ kind: 'text' | 'code'; content: s
   return parts
 }
 
+function isTableRow(line: string): boolean {
+  const t = line.trim()
+  return t.startsWith('|') && t.endsWith('|') && t.indexOf('|', 1) > 0
+}
+
+function isTableSeparator(line: string): boolean {
+  const cells = parseTableCells(line)
+  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c.trim()))
+}
+
+function parseTableCells(line: string): string[] {
+  const t = line.trim().replace(/^\|/, '').replace(/\|$/, '')
+  return t.split('|').map((c) => c.trim())
+}
+
 function TextBlock({ text }: { text: string }) {
   const lines = text.split('\n')
   const elements: React.ReactNode[] = []
   let listItems: string[] = []
+  let tableRows: string[] = []
 
   const flushList = (key: string) => {
     if (listItems.length === 0) return
@@ -71,12 +87,56 @@ function TextBlock({ text }: { text: string }) {
     listItems = []
   }
 
+  const flushTable = (key: string) => {
+    if (tableRows.length === 0) return
+    if (tableRows.length >= 2 && isTableSeparator(tableRows[1])) {
+      const headers = parseTableCells(tableRows[0])
+      const bodyRows = tableRows.slice(2).map(parseTableCells)
+      elements.push(
+        <div key={key} className="overflow-x-auto my-1.5 rounded border border-[var(--border-subtle)]">
+          <table className="w-full text-left border-collapse text-[11px]">
+            <thead className="bg-[var(--bg-subtle)] text-[var(--text-primary)]">
+              <tr>
+                {headers.map((h, i) => (
+                  <th key={i} className="px-2.5 py-1.5 font-bold border-b border-[var(--border-subtle)]">
+                    {renderInline(h)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border-subtle)]">
+              {bodyRows.map((cells, rIdx) => (
+                <tr key={rIdx} className="hover:bg-[var(--bg-subtle)]/40">
+                  {headers.map((_, cIdx) => (
+                    <td key={cIdx} className="px-2.5 py-1.5 align-top">
+                      {renderInline(cells[cIdx] ?? '')}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      )
+    } else {
+      tableRows.forEach((r, i) => elements.push(<p key={`${key}-${i}`}>{renderInline(r)}</p>))
+    }
+    tableRows = []
+  }
+
   lines.forEach((raw, idx) => {
     const trimmed = raw.trim()
     if (!trimmed) {
       flushList(`ul-${idx}`)
+      flushTable(`tbl-${idx}`)
       return
     }
+    if (isTableRow(trimmed)) {
+      flushList(`ul-${idx}`)
+      tableRows.push(trimmed)
+      return
+    }
+    flushTable(`tbl-${idx}`)
     if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
       listItems.push(trimmed.slice(2))
       return
@@ -105,11 +165,12 @@ function TextBlock({ text }: { text: string }) {
     }
   })
   flushList('ul-end')
+  flushTable('tbl-end')
   return <>{elements}</>
 }
 
-// Tokenize inline `code`, **bold**, and @agent-handle mentions cleanly.
-const INLINE_TOKEN_RE = /(`[^`]+`|\*\*[^*]+\*\*|(?:^|\s)@[A-Za-z0-9][A-Za-z0-9._-]{0,47})/g
+// Tokenize inline `code`, **bold**, *italic*, and @agent-handle mentions cleanly.
+const INLINE_TOKEN_RE = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|(?:^|\s)@[A-Za-z0-9][A-Za-z0-9._-]{0,47})/g
 
 function renderInline(line: string): React.ReactNode[] {
   const out: React.ReactNode[] = []
@@ -136,6 +197,12 @@ function renderInline(line: string): React.ReactNode[] {
         <strong key={match.index} className="font-bold text-[var(--text-primary)]">
           {tok.slice(2, -2)}
         </strong>,
+      )
+    } else if (tok.startsWith('*') && tok.endsWith('*')) {
+      out.push(
+        <em key={match.index} className="italic">
+          {tok.slice(1, -1)}
+        </em>,
       )
     } else {
       const leadingSpace = tok.startsWith(' ') ? ' ' : ''

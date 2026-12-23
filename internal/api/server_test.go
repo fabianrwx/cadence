@@ -677,4 +677,23 @@ func TestLoopbackMCPConfigAndReverseProxyEndpoints(t *testing.T) {
 	if !strings.Contains(string(rawMCP2), "http://127.0.0.1:8080/mcp") {
 		t.Fatalf("expected loopback endpoint preserved in .mcp.json after rotation, got: %s", string(rawMCP2))
 	}
+
+	// 3. A repo with a pre-existing foreign .mcp.json (e.g. legacy Shepherd) MUST still get "cadence" added!
+	legacyRepo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(legacyRepo, ".mcp.json"), []byte(`{"mcpServers":{"shepherd":{"command":"shepherd-mcp"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	createLegacy := httptest.NewRequest(http.MethodPost, "http://cadence.example.com/api/projects", strings.NewReader(
+		`{"key":"LEG","name":"Legacy Repo","root_dir":`+strconv.Quote(legacyRepo)+`}`,
+	))
+	createLegacy.Header.Set("Content-Type", "application/json")
+	createLegacyRec := httptest.NewRecorder()
+	srv.ServeHTTP(createLegacyRec, createLegacy)
+	if createLegacyRec.Code != http.StatusCreated {
+		t.Fatalf("POST legacy project failed: %d %s", createLegacyRec.Code, createLegacyRec.Body.String())
+	}
+	legacyMCP, _ := os.ReadFile(filepath.Join(legacyRepo, ".mcp.json"))
+	if !strings.Contains(string(legacyMCP), `"cadence"`) || !strings.Contains(string(legacyMCP), "http://127.0.0.1:8080/mcp") {
+		t.Fatalf("expected cadence server reconciled into repo with foreign .mcp.json, got: %s", string(legacyMCP))
+	}
 }

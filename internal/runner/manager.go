@@ -420,12 +420,28 @@ func (m *Manager) PrepareRunEnv(ctx context.Context, proj store.Project, ag stor
 		extraEnv = append(extraEnv, "GIT_COMMITTER_EMAIL=cadence@cadence.local")
 	}
 
+	m.mu.Lock()
+	toolsDir := m.toolsDir
+	miseDir := m.miseDir
+	encKey := m.encKey
+	m.mu.Unlock()
+
 	var mcpURL, mcpToken string
 	if proj.RootDir != "" {
 		candidate := filepath.Join(proj.RootDir, ".mcp.json")
 		if raw, err := os.ReadFile(candidate); err == nil {
-			mcpCfg = candidate
 			mcpURL, mcpToken = extractCadenceMCPFromConfig(raw)
+			if mcpURL != "" && mcpToken != "" {
+				mcpDir := filepath.Join(os.TempDir(), "cadence-mcp")
+				if toolsDir != "" {
+					mcpDir = filepath.Join(filepath.Dir(toolsDir), "mcp")
+				}
+				if isolated, wErr := mcp.WriteIsolatedCadenceMCPConfig(mcpDir, proj.Key, mcpURL, mcpToken); wErr == nil && isolated != "" {
+					mcpCfg = isolated
+				} else {
+					mcpCfg = candidate
+				}
+			}
 		}
 	}
 	if mcpURL != "" && mcpToken != "" {
@@ -437,12 +453,6 @@ func (m *Manager) PrepareRunEnv(ctx context.Context, proj store.Project, ag stor
 			_ = ensureGeminiMCPSettings(ctx, proj.RootDir, workDir, mcpURL, mcpToken)
 		}
 	}
-
-	m.mu.Lock()
-	toolsDir := m.toolsDir
-	miseDir := m.miseDir
-	encKey := m.encKey
-	m.mu.Unlock()
 
 	// Inject decrypted vault API keys ONLY for this agent's provider when the
 	// container environment does not already provide the env var.

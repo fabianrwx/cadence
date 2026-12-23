@@ -440,8 +440,28 @@ func TestGeminiStreamParsingResumeAndMCPSettings(t *testing.T) {
 		t.Fatalf("expected --resume gem-live-99 on run 2, got: %s", lines[1])
 	}
 
-	// Verify PrepareRunEnv injects default per-agent Git author/committer identity for container commits.
-	_, _, _, prepEnv := mgr.PrepareRunEnv(ctx, proj, ag, projRoot, "http://127.0.0.1:8080")
+	// Verify PrepareRunEnv writes an isolated Cadence-only MCP config (excluding foreign servers)
+	// and injects default per-agent Git author/committer identity for container commits.
+	_ = os.WriteFile(filepath.Join(projRoot, ".mcp.json"), []byte(`{"mcpServers":{"shepherd":{"command":"shepherd-mcp"},"cadence":{"command":"cadence","args":["mcp","--url","http://127.0.0.1:8080/mcp","--token","tok-gem-123"]}}}`), 0o600)
+	isolatedMCP, _, _, prepEnv := mgr.PrepareRunEnv(ctx, proj, ag, projRoot, "http://127.0.0.1:8080")
+	if isolatedMCP == "" || isolatedMCP == filepath.Join(projRoot, ".mcp.json") {
+		t.Fatalf("expected isolated MCP config outside repo, got %q", isolatedMCP)
+	}
+	isoRaw, err := os.ReadFile(isolatedMCP)
+	if err != nil {
+		t.Fatalf("read isolated MCP config: %v", err)
+	}
+	if !strings.Contains(string(isoRaw), `"cadence"`) || strings.Contains(string(isoRaw), `"shepherd"`) {
+		t.Fatalf("expected Cadence-only isolated MCP config without shepherd, got: %s", string(isoRaw))
+	}
+	_, claudeArgs, err := BuildCommand(RunRequest{Provider: "claude", Prompt: "hi", MCPConfigPath: isolatedMCP})
+	if err != nil || !strings.Contains(strings.Join(claudeArgs, " "), "--strict-mcp-config --mcp-config "+isolatedMCP) {
+		t.Fatalf("expected --strict-mcp-config for claude, got %v err=%v", claudeArgs, err)
+	}
+	_, gemMCPArgs, err := BuildCommand(RunRequest{Provider: "gemini", Prompt: "hi", MCPConfigPath: isolatedMCP})
+	if err != nil || !strings.Contains(strings.Join(gemMCPArgs, " "), "--allowed-mcp-server-names cadence") {
+		t.Fatalf("expected --allowed-mcp-server-names cadence for gemini, got %v err=%v", gemMCPArgs, err)
+	}
 	envJoined := strings.Join(prepEnv, "\n")
 	for _, want := range []string{
 		"GIT_AUTHOR_NAME=Gemini Dev",

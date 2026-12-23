@@ -172,7 +172,7 @@ func BuildCommand(req RunRequest) (string, []string, error) {
 			args = append(args, "--resume", req.ResumeID)
 		}
 		if req.MCPConfigPath != "" {
-			args = append(args, "--mcp-config", req.MCPConfigPath)
+			args = append(args, "--strict-mcp-config", "--mcp-config", req.MCPConfigPath)
 		}
 		return bin, args, nil
 
@@ -193,6 +193,9 @@ func BuildCommand(req RunRequest) (string, []string, error) {
 		}
 		if req.ResumeID != "" {
 			args = append(args, "--resume", req.ResumeID)
+		}
+		if req.MCPConfigPath != "" {
+			args = append(args, "--allowed-mcp-server-names", "cadence")
 		}
 		return bin, args, nil
 

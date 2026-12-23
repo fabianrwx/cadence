@@ -86,3 +86,91 @@ func ReconcileProjectMCPConfig(ctx context.Context, rootDir, baseURL, token stri
 	_ = vcs.EnsureLocalExclude(ctx, rootDir, ".mcp.json")
 	return nil
 }
+
+// HasCadenceServer reports whether a .mcp.json payload already defines a
+// "cadence" MCP server entry with non-empty --url and --token arguments.
+func HasCadenceServer(raw []byte) bool {
+	var doc struct {
+		MCPServers map[string]struct {
+			Args []string `json:"args"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return false
+	}
+	srv, ok := doc.MCPServers["cadence"]
+	if !ok {
+		return false
+	}
+	var hasURL, hasToken bool
+	for i := 0; i < len(srv.Args)-1; i++ {
+		if srv.Args[i] == "--url" && strings.TrimSpace(srv.Args[i+1]) != "" {
+			hasURL = true
+		}
+		if srv.Args[i] == "--token" && strings.TrimSpace(srv.Args[i+1]) != "" {
+			hasToken = true
+		}
+	}
+	return hasURL && hasToken
+}
+
+// WriteIsolatedCadenceMCPConfig writes a Cadence-only MCP config JSON file
+// outside the repository (mode 0600, atomic rename) so headless agent runs
+// using --strict-mcp-config never accidentally invoke legacy/foreign MCP
+// servers (such as Shepherd or other trackers) committed in a cloned repo.
+func WriteIsolatedCadenceMCPConfig(dir, projectKey, endpoint, token string) (string, error) {
+	if strings.TrimSpace(dir) == "" || strings.TrimSpace(endpoint) == "" || strings.TrimSpace(token) == "" {
+		return "", nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	safeKey := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, projectKey)
+	if safeKey == "" {
+		safeKey = "project"
+	}
+	cfgPath := filepath.Join(dir, safeKey+".mcp.json")
+	doc := map[string]any{
+		"mcpServers": map[string]any{
+			"cadence": map[string]any{
+				"command": CadenceCommand(),
+				"args":    []string{"mcp", "--url", endpoint, "--token", token},
+			},
+		},
+	}
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	raw = append(raw, '\n')
+
+	tmp, err := os.CreateTemp(dir, ".cadence-mcp.*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := os.Rename(tmpPath, cfgPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return cfgPath, nil
+}
