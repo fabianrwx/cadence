@@ -132,11 +132,11 @@ CGO_ENABLED=0 go build -o bin/cadence ./cmd/cadence
 ```
 Open **http://127.0.0.1:8080**.
 
-### 2. Multi-User Team Mode (Docker / Container)
+### 2. Multi-User Team Mode (Docker or Binary)
 Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images publish to GHCR on every release tag (`ghcr.io/fabianrwx/cadence:latest`), or you can build locally from [Dockerfile](Dockerfile). The container ships a non-root `node:22-bookworm-slim` runtime pre-configured for team mode (`CADENCE_AUTH_MODE=team`, `CADENCE_COOKIE_SECURE=true`, `CADENCE_TRUST_PROXY=true`, `CADENCE_DATA_DIR=/data`, automatic `$PORT` binding, and `HEALTHCHECK`).
 
+**With Docker Compose:**
 ```bash
-# Quickest self-hosted setup with Docker Compose:
 cp .env.example .env
 # Edit .env to set CADENCE_CREDENTIAL_KEY="$(openssl rand -base64 32)"
 docker compose up -d
@@ -145,11 +145,26 @@ docker compose up -d
 docker compose logs cadence
 ```
 
+**Or directly with the binary (Linux / macOS server, no Docker):**
+```bash
+# Behind an HTTPS reverse proxy (Caddy, Nginx, Cloudflare, ALB) — recommended for teams:
+CADENCE_CREDENTIAL_KEY="$(openssl rand -base64 32)" \
+cadence serve \
+  --addr 0.0.0.0:8080 \
+  --auth team \
+  --cookie-secure \
+  --trust-proxy \
+  --data-dir /var/lib/cadence
+
+# Trusted LAN / local testing over plain HTTP (omits --cookie-secure):
+cadence serve --addr 0.0.0.0:8080 --auth team --data-dir ~/.config/cadence
+```
+
 1. Open Cadence in your browser, paste the **One-time admin setup token** from the container/terminal logs, and create your admin account.
 2. In **Step 2**, click **Install CLI** for any coding agent CLIs you want (**Claude Code**, **Gemini CLI**, **OpenAI Codex**, **Pi**) and verify/save API keys (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`).
 3. Invite teammates anytime from **Team** in the top bar using single-use expiring invite links, and add more CLIs or rotate keys anytime from **Runtimes**.
 
-*(Prefer headless user creation? Run `./bin/cadence init-user --username admin --name "Engineering Lead" --password "your-strong-password"` before booting `serve --auth team`.)*
+*(Prefer headless user creation? Run `cadence init-user --username admin --name "Engineering Lead" --password "your-strong-password"` before booting `serve --auth team`.)*
 
 ### 3. Operational CLI Commands
 ```bash

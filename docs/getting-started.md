@@ -31,7 +31,7 @@ cadence serve --addr 127.0.0.1:8080 --seed
 
 Open **http://127.0.0.1:8080** in your browser.
 
-> **Windows users:** Run the one-line installer inside **WSL2** (recommended) or use **Docker Desktop** (Option B below) so coding-agent CLIs, Git worktrees, and shell test commands work seamlessly.
+> **Windows users:** Run the one-line installer inside **WSL2** (recommended) or use **Docker Desktop** (Option C below) so coding-agent CLIs, Git worktrees, and shell test commands work seamlessly.
 
 ### Or Build from Source
 
@@ -50,7 +50,34 @@ CGO_ENABLED=0 go build -o bin/cadence ./cmd/cadence
 
 ---
 
-## 3. Option B — Deploy with Docker / Containers (Team Mode)
+## 3. Option B — Run the Binary in Team Mode (VM / Shared Host / LAN)
+
+If you installed the prebuilt `cadence` binary directly on a Linux VM, Mac Mini, or shared host (without Docker), pass `--auth team` and bind `0.0.0.0:8080`:
+
+```bash
+# Production behind an HTTPS reverse proxy (Caddy, Nginx, Cloudflare Tunnel, ALB):
+export CADENCE_CREDENTIAL_KEY="$(openssl rand -base64 32)"   # persist this in your secret manager / systemd unit
+cadence serve \
+  --addr 0.0.0.0:8080 \
+  --auth team \
+  --cookie-secure \
+  --trust-proxy \
+  --data-dir /var/lib/cadence
+```
+
+For quick testing on a trusted private LAN over plain HTTP (no TLS reverse proxy yet), omit `--cookie-secure` so browsers accept session cookies over `http://<lan-ip>:8080`:
+
+```bash
+cadence serve --addr 0.0.0.0:8080 --auth team --data-dir ~/.config/cadence
+```
+
+> **Firewall & HTTPS notes:**
+> - **Host firewall:** If other devices on your LAN cannot reach `http://<host-ip>:8080`, allow port `8080` from your local subnet only — e.g. on Linux with `ufw`: `sudo ufw allow from 192.168.0.0/24 to any port 8080 proto tcp`.
+> - **TLS for real teams:** Never expose plain HTTP on untrusted Wi-Fi or the public internet. Put TLS in front of Cadence (Caddy, Nginx, Tailscale, or a reverse proxy) and enable `--cookie-secure --trust-proxy`.
+
+---
+
+## 4. Option C — Deploy with Docker / Containers (Team Mode)
 
 The included [Dockerfile](../Dockerfile) builds a multi-stage `node:22-bookworm-slim` image containing:
 - The static `cadence` binary (`/usr/local/bin/cadence`)
@@ -100,7 +127,7 @@ docker run -d \
 
 ---
 
-## 4. Two-Step First-Run Onboarding (Team Mode)
+## 5. Two-Step First-Run Onboarding (Team Mode)
 
 When Cadence starts in `team` mode with an empty `users` table, it automatically protects initial setup with a cryptographically random **one-time startup token** (256-bit, held in memory only, never written to env vars or disk).
 
@@ -133,7 +160,7 @@ See [Agents, Runtimes & MCP Manual](agents-and-runtimes.md) for deep details on 
 
 ---
 
-## 5. Inviting Teammates (Admin-Only)
+## 6. Inviting Teammates (Admin-Only)
 
 Never share admin credentials or put teammate passwords in environment variables.
 
@@ -147,7 +174,7 @@ Never share admin credentials or put teammate passwords in environment variables
 
 ---
 
-## 6. Adding Your First Project (Local or Remote Clone)
+## 7. Adding Your First Project (Local or Remote Clone)
 
 Click **`+`** next to the project switcher in the top header to open **Create Project**.
 

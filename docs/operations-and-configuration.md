@@ -56,7 +56,7 @@ All state lives inside `CADENCE_DATA_DIR` (defaults to `~/.config/cadence` local
 ## 3. CLI Subcommands Reference
 
 ```text
-usage: cadence <serve|init-user|backup|mcp|git-credential|rotate-key|self-test> [flags]
+usage: cadence <serve|init-user|backup|mcp|git-credential|rotate-key|self-test|version> [flags]
 ```
 
 ### `cadence serve`
@@ -67,7 +67,12 @@ cadence serve \
   [--data-dir ~/.config/cadence] \
   [--auth local|team] \
   [--cookie-secure] \
+  [--trust-proxy] \
   [--seed]
+
+# Example — Multi-user team mode behind an HTTPS reverse proxy:
+CADENCE_CREDENTIAL_KEY="<base64-32-byte-key>" \
+cadence serve --addr 0.0.0.0:8080 --auth team --cookie-secure --trust-proxy --data-dir /var/lib/cadence
 ```
 
 ### `cadence init-user`
