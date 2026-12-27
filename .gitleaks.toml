@@ -1,0 +1,12 @@
+title = "Cadence Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Allow synthetic fake API key and token fixtures in Go unit tests"
+paths = ['''_test\.go$''']
+regexes = [
+  '''AIza-from-env-123''',
+  '''ghp_wrong_secret_777''',
+]

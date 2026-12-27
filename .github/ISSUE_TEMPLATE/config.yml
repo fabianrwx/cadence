@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/fabianrwx/cadence/security/advisories/new
+    about: Privately report a security vulnerability instead of opening a public issue.
+  - name: Documentation Manual
+    url: https://github.com/fabianrwx/cadence/blob/main/docs/getting-started.md
+    about: Check setup, agent runtime, and deployment guides first.
