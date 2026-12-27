@@ -15,14 +15,28 @@ Cadence ships as a single static Go binary with an embedded React UI and support
 
 ---
 
-## 2. Option A — Run Locally from Source
+## 2. Option A — Install the Prebuilt Binary (macOS, Linux & WSL2)
 
-### Prerequisites
-- **Go 1.27+**
-- **Node.js 22+** (only required to build the embedded UI bundle, or for one-click agent CLI installs)
-- **Git**
+No Go or Node toolchain is required to run Cadence locally. The installer script detects your OS/CPU, fetches the latest [GitHub Release](https://github.com/fabianrwx/cadence/releases/latest), verifies its SHA-256 against `checksums.txt`, and installs `cadence`:
 
-### Build & Start
+```bash
+curl -fsSL https://raw.githubusercontent.com/fabianrwx/cadence/main/scripts/install.sh | sh
+
+# Start Cadence in local solo mode:
+cadence serve --addr 127.0.0.1:8080
+
+# (Optional) Start with a pre-seeded demo project to explore the UI:
+cadence serve --addr 127.0.0.1:8080 --seed
+```
+
+Open **http://127.0.0.1:8080** in your browser.
+
+> **Windows users:** Run the one-line installer inside **WSL2** (recommended) or use **Docker Desktop** (Option B below) so coding-agent CLIs, Git worktrees, and shell test commands work seamlessly.
+
+### Or Build from Source
+
+Requires **Go 1.27+**, **Node.js 22+**, and **Git**:
+
 ```bash
 # 1. Build the embedded React SPA
 cd web && npm ci && npm run build && cd ..
@@ -32,12 +46,7 @@ CGO_ENABLED=0 go build -o bin/cadence ./cmd/cadence
 
 # 3. Start Cadence in local solo mode
 ./bin/cadence serve --addr 127.0.0.1:8080
-
-# (Optional) Start with a pre-seeded demo project to explore the UI:
-./bin/cadence serve --addr 127.0.0.1:8080 --seed
 ```
-
-Open **http://127.0.0.1:8080** in your browser.
 
 ---
 

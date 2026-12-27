@@ -9,6 +9,48 @@
 
 ---
 
+## Download & Install
+
+No Go or Node toolchain required — Cadence ships as a single static binary with the full React UI embedded inside.
+
+### One-Line Install (macOS, Linux & Windows WSL2)
+Downloads the latest release for your OS/CPU, verifies its SHA-256 against `checksums.txt`, and installs `cadence` to `/usr/local/bin` (or `~/.local/bin`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/fabianrwx/cadence/main/scripts/install.sh | sh
+```
+
+Start Cadence locally and open **http://127.0.0.1:8080**:
+
+```bash
+cadence serve --addr 127.0.0.1:8080
+
+# Or explore with a pre-seeded sample project:
+cadence serve --addr 127.0.0.1:8080 --seed
+```
+
+*(Pin a version with `CADENCE_VERSION=v1.3.7` or pick a custom directory with `CADENCE_INSTALL_DIR=~/bin`.)*
+
+### Prebuilt Binaries & Platforms
+
+| Platform | Architecture | Download / Method |
+|---|---|---|
+| **macOS** (Apple Silicon) | `darwin/arm64` | [Latest Release](https://github.com/fabianrwx/cadence/releases/latest) (`cadence_*_darwin_arm64.tar.gz`) |
+| **macOS** (Intel) | `darwin/amd64` | [Latest Release](https://github.com/fabianrwx/cadence/releases/latest) (`cadence_*_darwin_amd64.tar.gz`) |
+| **Linux** (x86_64) | `linux/amd64` | [Latest Release](https://github.com/fabianrwx/cadence/releases/latest) (`cadence_*_linux_amd64.tar.gz`) |
+| **Linux** (ARM64) | `linux/arm64` | [Latest Release](https://github.com/fabianrwx/cadence/releases/latest) (`cadence_*_linux_arm64.tar.gz`) |
+| **Windows** | WSL2 or Docker | Run the 1-line installer inside **WSL2**, or run via **Docker Desktop** (`docker compose up -d`) — recommended so coding-agent CLIs (`claude`, `gemini`, `codex`), Git worktrees, and shell test suites work natively without Windows shell edge cases. |
+| **Containers** (Multi-Arch) | `linux/amd64`, `linux/arm64` | `docker pull ghcr.io/fabianrwx/cadence:latest` |
+
+> **Manual extraction (macOS / Linux):**
+> ```bash
+> tar -xzf cadence_*_<os>_<arch>.tar.gz cadence
+> chmod +x cadence
+> ./cadence serve --addr 127.0.0.1:8080
+> ```
+
+---
+
 ## Documentation Manual
 
 | Guide | What It Covers |
@@ -73,8 +115,10 @@
 
 ## Quick Start
 
-### 1. Local-First Solo Mode (Build from Source)
-Requires Go `1.27+` and Node `22+` (for building the embedded UI and optional runtime CLI installs).
+### 1. Local-First Solo Mode (Prebuilt Binary or Build from Source)
+The fastest way is the [one-line binary installer](#download--install) above (`cadence serve --addr 127.0.0.1:8080`).
+
+To build from source instead (requires Go `1.27+` and Node `22+`):
 
 ```bash
 cd web && npm ci && npm run build && cd ..
@@ -100,8 +144,6 @@ docker compose up -d
 # View the one-time admin setup token printed at startup:
 docker compose logs cadence
 ```
-
-Prebuilt static binaries (`linux`/`darwin`, `amd64`/`arm64`) with `checksums.txt` are also attached to every [GitHub Release](https://github.com/fabianrwx/cadence/releases).
 
 1. Open Cadence in your browser, paste the **One-time admin setup token** from the container/terminal logs, and create your admin account.
 2. In **Step 2**, click **Install CLI** for any coding agent CLIs you want (**Claude Code**, **Gemini CLI**, **OpenAI Codex**, **Pi**) and verify/save API keys (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`).
