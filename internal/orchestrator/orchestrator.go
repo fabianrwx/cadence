@@ -216,8 +216,56 @@ func (o *Orchestrator) dispatchQueuedDirective(ctx context.Context, queued store
 		ResumeLast:    true,
 	})
 	if err != nil && !errors.Is(err, runner.ErrIssueBusy) {
-		log.Printf("orchestrator: directive dispatch %s failed: %v", iss.Key, err)
+		if errors.Is(err, runner.ErrBudgetCap) {
+			o.handleBudgetCapDispatchError(ctx, proj, iss, "Directive", err)
+		} else {
+			log.Printf("orchestrator: directive dispatch %s failed: %v", iss.Key, err)
+		}
 	}
+}
+
+func (o *Orchestrator) handleBudgetCapDispatchError(ctx context.Context, proj store.Project, iss store.Issue, stage string, dispatchErr error) {
+	latest, err := o.store.GetIssue(ctx, proj.ID, iss.ID)
+	if err != nil {
+		return
+	}
+	reason := strings.TrimPrefix(dispatchErr.Error(), "runner: ")
+	if latest.NeedsHuman && latest.HumanReason == reason {
+		return
+	}
+	latest.NeedsHuman = true
+	latest.HumanReason = reason
+	updated, err := o.store.UpdateIssue(ctx, latest, "")
+	if err != nil {
+		log.Printf("orchestrator: mark budget cap on %s failed: %v", iss.Key, err)
+		return
+	}
+	if _, cErr := o.store.CreateComment(ctx, store.IssueComment{
+		ID:         uuid.NewString(),
+		ProjectID:  proj.ID,
+		IssueID:    updated.ID,
+		AuthorName: "Budget Circuit Breaker",
+		AuthorKind: "system",
+		Kind:       domain.CommentEscalation,
+		Body: fmt.Sprintf(
+			"**%s paused — %s.**\n\nRaise this issue's budget in **Development & Cost** (or update Project Settings → **Workflow & Budgets** with *Apply to existing open issues*) to resume.",
+			stage, reason,
+		),
+	}); cErr != nil {
+		log.Printf("orchestrator: record budget cap comment %s failed: %v", iss.Key, cErr)
+	}
+	o.bus.Publish(events.Event{
+		Type:      "budget.alert",
+		ProjectID: proj.ID,
+		EntityID:  updated.ID,
+		Payload: map[string]any{
+			"issue_key":  updated.Key,
+			"cost_usd":   updated.CostUSD,
+			"limit_usd":  updated.BudgetUSD,
+			"reason":     reason,
+		},
+	})
+	o.bus.Publish(events.Event{Type: "issue.updated", ProjectID: proj.ID, EntityID: updated.ID, Payload: updated})
 }
 
 func (o *Orchestrator) reactToIssueUpdate(ctx context.Context, iss store.Issue, finishedRunKind string) {
@@ -229,8 +277,9 @@ func (o *Orchestrator) reactToIssueUpdate(ctx context.Context, iss store.Issue, 
 	switch iss.Status {
 	case domain.StatusInReview:
 		// Auto-dispatch independent QA Reviewer!
-		// Never immediately re-dispatch QA if a QA review run just exited without changing status.
-		if finishedRunKind == "review" || o.runs.HasActiveIssueRun(iss.ID) {
+		// Never immediately re-dispatch QA if a QA review run just exited without changing status
+		// or while the issue is waiting on human attention (e.g. budget cap).
+		if finishedRunKind == "review" || o.runs.HasActiveIssueRun(iss.ID) || iss.NeedsHuman {
 			return
 		}
 		o.dispatchQAReviewer(ctx, proj, iss)
@@ -242,7 +291,7 @@ func (o *Orchestrator) reactToIssueUpdate(ctx context.Context, iss store.Issue, 
 		if finishedRunKind == "implement" || finishedRunKind == "heal" || finishedRunKind == "directive" {
 			return
 		}
-		if o.runs.HasActiveIssueRun(iss.ID) || iss.AssignedAgentID == "" {
+		if o.runs.HasActiveIssueRun(iss.ID) || iss.AssignedAgentID == "" || iss.NeedsHuman {
 			return
 		}
 		if iss.ReviewRounds == 0 && !(iss.HealAttempts > 0 && iss.MergeState == domain.MergeFailed) {
@@ -386,7 +435,11 @@ func (o *Orchestrator) dispatchQAReviewer(ctx context.Context, proj store.Projec
 		Prompt:     prompt,
 		BaseAPIURL: o.baseAPIURL,
 	}); err != nil && !errors.Is(err, runner.ErrIssueBusy) && !errors.Is(err, runner.ErrMaxConcurrent) {
-		log.Printf("orchestrator: auto-QA dispatch %s failed: %v", iss.Key, err)
+		if errors.Is(err, runner.ErrBudgetCap) {
+			o.handleBudgetCapDispatchError(ctx, proj, iss, "QA Review", err)
+		} else {
+			log.Printf("orchestrator: auto-QA dispatch %s failed: %v", iss.Key, err)
+		}
 	}
 }
 
@@ -482,7 +535,11 @@ func (o *Orchestrator) dispatchReworkOrHeal(ctx context.Context, proj store.Proj
 		BaseAPIURL: o.baseAPIURL,
 		ResumeLast: true,
 	}); err != nil && !errors.Is(err, runner.ErrIssueBusy) && !errors.Is(err, runner.ErrMaxConcurrent) {
-		log.Printf("orchestrator: auto-rework dispatch %s failed: %v", iss.Key, err)
+		if errors.Is(err, runner.ErrBudgetCap) {
+			o.handleBudgetCapDispatchError(ctx, proj, iss, "Auto-Rework", err)
+		} else {
+			log.Printf("orchestrator: auto-rework dispatch %s failed: %v", iss.Key, err)
+		}
 	}
 }
 

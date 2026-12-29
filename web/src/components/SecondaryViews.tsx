@@ -915,6 +915,7 @@ export function SettingsView({ project, onDeleted }: { project: Project; onDelet
   const [maxConcurrent, setMaxConcurrent] = useState(project.max_concurrent_runs)
   const [budgetLimit, setBudgetLimit] = useState(project.budget_limit_usd)
   const [issueBudget, setIssueBudget] = useState(project.default_issue_budget_usd)
+  const [applyIssueBudgetToOpen, setApplyIssueBudgetToOpen] = useState(false)
   const [testCmd, setTestCmd] = useState(project.test_command)
   const [previewCmd, setPreviewCmd] = useState(project.preview_command)
   const [preQAGate, setPreQAGate] = useState(project.pre_qa_gate_enabled ?? true)
@@ -942,12 +943,21 @@ export function SettingsView({ project, onDeleted }: { project: Project; onDelet
 
   const saveMut = useMutation({
     mutationFn: (payload: Record<string, unknown>) => api.updateProject(project.key, payload),
-    onSuccess: () => {
+    onSuccess: (_data, payload) => {
       setErrMsg('')
-      setSavedMsg('Settings saved.')
+      const appliedOpen = Boolean(payload.apply_issue_budget_to_open)
+      setSavedMsg(
+        appliedOpen
+          ? `Settings saved — updated existing open issues to $${Number(payload.default_issue_budget_usd ?? issueBudget).toFixed(2)}.`
+          : 'Settings saved.',
+      )
+      setApplyIssueBudgetToOpen(false)
       setGitToken('')
       void qc.invalidateQueries({ queryKey: ['projects'] })
-      setTimeout(() => setSavedMsg(''), 2500)
+      void qc.invalidateQueries({ queryKey: ['issues', project.key] })
+      void qc.invalidateQueries({ queryKey: ['issue-detail', project.key] })
+      void qc.invalidateQueries({ queryKey: ['mission', project.key] })
+      setTimeout(() => setSavedMsg(''), 3500)
     },
     onError: (err: Error) => {
       setSavedMsg('')
@@ -1112,12 +1122,54 @@ export function SettingsView({ project, onDeleted }: { project: Project; onDelet
               <input type="number" min={1} max={16} value={maxConcurrent} onChange={(e) => setMaxConcurrent(Number(e.target.value))} className="w-full px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" />
             </Field>
             <Field label="Project Budget Limit ($)">
-              <input type="number" step="1" value={budgetLimit} onChange={(e) => setBudgetLimit(Number(e.target.value))} className="w-full px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" />
+              <input
+                id="proj-budget-limit"
+                name="budget_limit_usd"
+                type="number"
+                min="0.01"
+                step="any"
+                value={budgetLimit}
+                onChange={(e) => setBudgetLimit(Number(e.target.value))}
+                className="w-full px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
+              />
             </Field>
             <Field label="Default Issue Budget ($)">
-              <input type="number" step="0.5" value={issueBudget} onChange={(e) => setIssueBudget(Number(e.target.value))} className="w-full px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" />
+              <input
+                id="proj-default-issue-budget"
+                name="default_issue_budget_usd"
+                type="number"
+                min="0.01"
+                step="any"
+                value={issueBudget}
+                onChange={(e) => {
+                  const next = Number(e.target.value)
+                  setIssueBudget(next)
+                  if (next !== project.default_issue_budget_usd) {
+                    setApplyIssueBudgetToOpen(true)
+                  }
+                }}
+                className="w-full px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
+              />
             </Field>
           </div>
+          <label className="flex items-start gap-2.5 p-3 rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] cursor-pointer">
+            <input
+              id="proj-apply-budget-open"
+              name="apply_issue_budget_to_open"
+              type="checkbox"
+              checked={applyIssueBudgetToOpen}
+              onChange={(e) => setApplyIssueBudgetToOpen(e.target.checked)}
+              className="mt-0.5 accent-[var(--brand)]"
+            />
+            <div>
+              <div className="font-bold text-[var(--text-primary)]">
+                Apply Default Issue Budget to existing open issues
+              </div>
+              <div className="text-[11px] text-[var(--text-muted)]">
+                Updates the per-story budget cap on all non-done stories in this project (and clears paused budget-cap alerts when the new budget exceeds current spend). Uncheck to apply only to future issues.
+              </div>
+            </div>
+          </label>
           <Field label="Custom Pre/Post-Merge Test Command">
             <input value={testCmd} onChange={(e) => setTestCmd(e.target.value)} placeholder="e.g., go test ./... -race" className="w-full font-mono px-3 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" />
           </Field>
@@ -1147,6 +1199,7 @@ export function SettingsView({ project, onDeleted }: { project: Project; onDelet
                 max_concurrent_runs: maxConcurrent,
                 budget_limit_usd: budgetLimit,
                 default_issue_budget_usd: issueBudget,
+                apply_issue_budget_to_open: applyIssueBudgetToOpen,
                 test_command: testCmd,
                 preview_command: previewCmd,
                 pre_qa_gate_enabled: preQAGate,

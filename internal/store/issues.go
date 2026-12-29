@@ -5,9 +5,22 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/fabianrwx/cadence/internal/domain"
 )
+
+// IsBudgetHumanReason reports whether a NeedsHuman reason was caused by a
+// budget cap / circuit breaker so raising the budget can safely clear it.
+func IsBudgetHumanReason(reason string) bool {
+	return strings.Contains(strings.ToLower(reason), "budget")
+}
+
+// IssueBudgetChange records an open issue whose budget_usd was updated in bulk.
+type IssueBudgetChange struct {
+	Issue        Issue
+	OldBudgetUSD float64
+}
 
 const issueSelectCols = `
 	i.id, i.project_id, p.key, COALESCE(i.epic_id, ''), COALESCE(i.parent_issue_id, ''),
@@ -238,6 +251,74 @@ func (s *Store) DeleteIssue(ctx context.Context, projectID, issueID string) erro
 		return ErrNotFound
 	}
 	return nil
+}
+
+// UpdateOpenIssueBudgets updates budget_usd on every non-done issue in projectID
+// inside a single short transaction. If an updated issue was paused solely due
+// to a budget cap and the new budget exceeds its current spend, NeedsHuman is
+// cleared automatically.
+func (s *Store) UpdateOpenIssueBudgets(ctx context.Context, projectID string, budgetUSD float64) ([]IssueBudgetChange, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("store: begin update open issue budgets: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT `+issueSelectCols+`
+		FROM issues i
+		JOIN projects p ON p.id = i.project_id
+		WHERE i.project_id = ? AND i.status != ?
+		ORDER BY i.number ASC`,
+		projectID, string(domain.StatusDone),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: list open issues for budget update: %w", err)
+	}
+	var openIssues []Issue
+	for rows.Next() {
+		iss, err := scanIssue(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		openIssues = append(openIssues, iss)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	now := nowUTC()
+	var updated []IssueBudgetChange
+	for _, iss := range openIssues {
+		clearHuman := iss.NeedsHuman && IsBudgetHumanReason(iss.HumanReason) && budgetUSD > iss.CostUSD
+		if iss.BudgetUSD == budgetUSD && !clearHuman {
+			continue
+		}
+		oldBudget := iss.BudgetUSD
+		iss.BudgetUSD = budgetUSD
+		iss.UpdatedAt = now
+		if clearHuman {
+			iss.NeedsHuman = false
+			iss.HumanReason = ""
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE issues
+			SET budget_usd = ?, needs_human = ?, human_reason = ?, updated_at = ?
+			WHERE id = ? AND project_id = ?`,
+			iss.BudgetUSD, boolToInt(iss.NeedsHuman), iss.HumanReason, iss.UpdatedAt, iss.ID, projectID,
+		); err != nil {
+			return nil, fmt.Errorf("store: update issue %s budget: %w", iss.Key, err)
+		}
+		updated = append(updated, IssueBudgetChange{Issue: iss, OldBudgetUSD: oldBudget})
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("store: commit update open issue budgets: %w", err)
+	}
+	return updated, nil
 }
 
 // --- Dependencies ---

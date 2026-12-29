@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
@@ -10,6 +10,7 @@ import {
   History,
   Link2,
   MessageSquare,
+  Pencil,
   Play,
   Plus,
   Send,
@@ -60,6 +61,12 @@ export function IssueDetailModal({
   const [titleDraft, setTitleDraft] = useState('')
   const [editingDesc, setEditingDesc] = useState(false)
   const [descDraft, setDescDraft] = useState('')
+  const [editingBudget, setEditingBudget] = useState(false)
+  const [budgetDraft, setBudgetDraft] = useState('')
+
+  useEffect(() => {
+    setEditingBudget(false)
+  }, [issueKey])
   const [newAC, setNewAC] = useState('')
   const [newSubtaskTitle, setNewSubtaskTitle] = useState('')
   const [commentBody, setCommentBody] = useState('')
@@ -194,6 +201,31 @@ export function IssueDetailModal({
   const epic = epics.find((e) => e.id === issue.epic_id)
   const assignedAgent = agents.find((a) => a.id === issue.assigned_agent_id)
   const budgetPct = issue.budget_usd > 0 ? Math.min(100, Math.round((issue.cost_usd / issue.budget_usd) * 100)) : 0
+  const budgetCapReached = issue.budget_usd > 0 && issue.cost_usd >= issue.budget_usd
+
+  const openBudgetEditor = (suggested?: number) => {
+    const startVal = suggested ?? (issue.budget_usd > 0 ? issue.budget_usd : 5)
+    setBudgetDraft(String(Number(startVal.toFixed(2))))
+    setEditingBudget(true)
+  }
+
+  const saveBudget = () => {
+    const parsed = Number(budgetDraft)
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      setErrorMsg('Story budget must be greater than $0.')
+      return
+    }
+    updateMut.mutate(
+      { budget_usd: parsed },
+      {
+        onSuccess: () => {
+          setEditingBudget(false)
+          setInfoMsg(`Story budget updated to $${parsed.toFixed(2)}.`)
+          setTimeout(() => setInfoMsg(''), 3500)
+        },
+      },
+    )
+  }
 
   const handleToggleAC = (acId: string) => {
     const next = issue.acceptance_criteria.map((c) => (c.id === acId ? { ...c, done: !c.done } : c))
@@ -1012,19 +1044,109 @@ export function IssueDetailModal({
                   Merged SHA: {issue.merged_sha.slice(0, 10)}
                 </div>
               )}
-              <div className="pt-1">
-                <div className="flex justify-between text-[11px] mb-1">
+              <div className="pt-1 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
                   <span className="text-[var(--text-muted)]">Budget Spend</span>
-                  <span className="font-mono font-semibold">
-                    ${issue.cost_usd.toFixed(2)} / ${issue.budget_usd.toFixed(2)}
-                  </span>
+                  {!editingBudget ? (
+                    <button
+                      type="button"
+                      onClick={() => openBudgetEditor()}
+                      title="Edit story budget cap"
+                      className="inline-flex items-center gap-1 font-mono font-semibold text-[var(--text-primary)] hover:text-[var(--brand)] transition"
+                    >
+                      <span>
+                        ${issue.cost_usd.toFixed(2)} / ${issue.budget_usd.toFixed(2)}
+                      </span>
+                      <Pencil className="w-3 h-3 text-[var(--text-muted)]" />
+                    </button>
+                  ) : (
+                    <span className="font-mono text-[var(--text-muted)]">
+                      Spent ${issue.cost_usd.toFixed(2)}
+                    </span>
+                  )}
                 </div>
+
+                {editingBudget && (
+                  <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 space-y-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-mono text-[var(--text-muted)]">$</span>
+                      <input
+                        id="issue-budget-usd"
+                        name="budget_usd"
+                        type="number"
+                        min="0.01"
+                        step="any"
+                        aria-label="Story budget USD"
+                        value={budgetDraft}
+                        onChange={(e) => setBudgetDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            saveBudget()
+                          } else if (e.key === 'Escape') {
+                            setEditingBudget(false)
+                          }
+                        }}
+                        autoFocus
+                        className="w-full min-w-0 font-mono text-xs px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-primary)]"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {[5, 25, 50].map((inc) => (
+                        <button
+                          key={inc}
+                          type="button"
+                          onClick={() => {
+                            const base = Math.max(Number(budgetDraft) || 0, issue.cost_usd, issue.budget_usd)
+                            setBudgetDraft(String(Number((base + inc).toFixed(2))))
+                          }}
+                          className="flex-1 px-1.5 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:border-[var(--brand)] text-[10px] font-mono font-semibold text-[var(--text-secondary)]"
+                        >
+                          +${inc}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setEditingBudget(false)}
+                        className="px-2 py-1 rounded text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={updateMut.isPending || !(Number(budgetDraft) > 0)}
+                        onClick={saveBudget}
+                        className="px-2.5 py-1 rounded text-[11px] font-semibold bg-[var(--brand)] text-white hover:bg-[var(--brand-hover)] disabled:opacity-40"
+                      >
+                        Save
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div className="w-full h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
                   <div
-                    className={`h-full rounded-full ${budgetPct > 85 ? 'bg-red-500' : 'bg-[var(--brand)]'}`}
+                    className={`h-full rounded-full ${budgetCapReached || budgetPct > 85 ? 'bg-red-500' : 'bg-[var(--brand)]'}`}
                     style={{ width: `${budgetPct}%` }}
                   />
                 </div>
+
+                {budgetCapReached && !editingBudget && (
+                  <div className="flex items-center justify-between gap-2 rounded bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 px-2 py-1.5 text-[11px] text-red-700 dark:text-red-300">
+                    <span className="font-medium">Budget cap reached</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openBudgetEditor(Math.max(Math.ceil(issue.cost_usd + 10), Math.ceil(issue.budget_usd * 2)))
+                      }
+                      className="shrink-0 font-semibold underline hover:no-underline"
+                    >
+                      Raise
+                    </button>
+                  </div>
+                )}
               </div>
               <div className="flex justify-between text-[11px] text-[var(--text-muted)] pt-1">
                 <span>QA Rounds: {issue.review_rounds}</span>

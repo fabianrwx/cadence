@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1022,8 +1023,9 @@ type UpdateProjectInput struct {
 	WebhookURL            *string              `json:"webhook_url"`
 	WebhookSecret         *string              `json:"webhook_secret"`
 	WebhookEvents         *[]string            `json:"webhook_events"`
-	BudgetLimitUSD        *float64             `json:"budget_limit_usd"`
-	DefaultIssueBudgetUSD *float64             `json:"default_issue_budget_usd"`
+	BudgetLimitUSD         *float64             `json:"budget_limit_usd"`
+	DefaultIssueBudgetUSD  *float64             `json:"default_issue_budget_usd"`
+	ApplyIssueBudgetToOpen *bool                `json:"apply_issue_budget_to_open"`
 }
 
 func (s *Service) UpdateProject(ctx context.Context, keyOrID string, in UpdateProjectInput) (store.Project, error) {
@@ -1130,16 +1132,43 @@ func (s *Service) UpdateProject(ctx context.Context, keyOrID string, in UpdatePr
 		}
 		p.WebhookEvents = normEvs
 	}
-	if in.BudgetLimitUSD != nil && *in.BudgetLimitUSD > 0 {
+	if in.BudgetLimitUSD != nil {
+		if math.IsNaN(*in.BudgetLimitUSD) || math.IsInf(*in.BudgetLimitUSD, 0) || *in.BudgetLimitUSD <= 0 {
+			return store.Project{}, fmt.Errorf("%w: budget_limit_usd must be greater than 0", ErrValidation)
+		}
 		p.BudgetLimitUSD = *in.BudgetLimitUSD
 	}
-	if in.DefaultIssueBudgetUSD != nil && *in.DefaultIssueBudgetUSD > 0 {
+	if in.DefaultIssueBudgetUSD != nil {
+		if math.IsNaN(*in.DefaultIssueBudgetUSD) || math.IsInf(*in.DefaultIssueBudgetUSD, 0) || *in.DefaultIssueBudgetUSD <= 0 {
+			return store.Project{}, fmt.Errorf("%w: default_issue_budget_usd must be greater than 0", ErrValidation)
+		}
 		p.DefaultIssueBudgetUSD = *in.DefaultIssueBudgetUSD
 	}
 
 	updated, err := s.store.UpdateProject(ctx, p)
 	if err != nil {
 		return store.Project{}, err
+	}
+	if in.ApplyIssueBudgetToOpen != nil && *in.ApplyIssueBudgetToOpen && updated.DefaultIssueBudgetUSD > 0 {
+		changed, err := s.store.UpdateOpenIssueBudgets(ctx, updated.ID, updated.DefaultIssueBudgetUSD)
+		if err != nil {
+			return store.Project{}, err
+		}
+		for _, ch := range changed {
+			if ch.OldBudgetUSD != ch.Issue.BudgetUSD {
+				if err := s.store.RecordHistory(ctx, store.IssueHistory{
+					ID:        uuid.NewString(),
+					ProjectID: updated.ID,
+					IssueID:   ch.Issue.ID,
+					Field:     "budget_usd",
+					OldValue:  fmt.Sprintf("$%.2f", ch.OldBudgetUSD),
+					NewValue:  fmt.Sprintf("$%.2f", ch.Issue.BudgetUSD),
+				}); err != nil {
+					return store.Project{}, err
+				}
+			}
+			s.bus.Publish(events.Event{Type: "issue.updated", ProjectID: updated.ID, EntityID: ch.Issue.ID, Payload: ch.Issue})
+		}
 	}
 	s.bus.Publish(events.Event{Type: "project.updated", ProjectID: updated.ID, EntityID: updated.ID, Payload: updated})
 	return updated, nil
@@ -1470,8 +1499,20 @@ func (s *Service) UpdateIssue(ctx context.Context, projKeyOrID, issueIDOrKey, ac
 	if in.HumanReason != nil {
 		next.HumanReason = *in.HumanReason
 	}
-	if in.BudgetUSD != nil && *in.BudgetUSD > 0 {
-		next.BudgetUSD = *in.BudgetUSD
+	if in.BudgetUSD != nil {
+		if math.IsNaN(*in.BudgetUSD) || math.IsInf(*in.BudgetUSD, 0) || *in.BudgetUSD <= 0 {
+			return store.Issue{}, fmt.Errorf("%w: budget_usd must be greater than 0", ErrValidation)
+		}
+		if *in.BudgetUSD != cur.BudgetUSD {
+			next.BudgetUSD = *in.BudgetUSD
+			changes = append(changes, change{"budget_usd", fmt.Sprintf("$%.2f", cur.BudgetUSD), fmt.Sprintf("$%.2f", next.BudgetUSD)})
+		}
+		// If the issue was paused due to a budget cap and the new budget exceeds
+		// current spend, automatically clear the stale budget NeedsHuman flag.
+		if in.NeedsHuman == nil && cur.NeedsHuman && store.IsBudgetHumanReason(cur.HumanReason) && next.BudgetUSD > next.CostUSD {
+			next.NeedsHuman = false
+			next.HumanReason = ""
+		}
 	}
 
 	var expected domain.IssueStatus
